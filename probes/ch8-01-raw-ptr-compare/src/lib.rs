@@ -27,7 +27,10 @@
 //! - `control`: `walk_n`, the same raw-pointer walk counted by an index, with
 //!   no pointer comparison;
 //! - `eval-lemma`: `walk_n` again, with a proof module that also checks by
-//!   `rfl` that `evalBinOp .lt` on two pointer values is `.unsupported`.
+//!   `rfl` that `evalBinOp .lt` on two pointer values is `.unsupported`;
+//! - `ne-addr`, `ne-cast`, `ptr-eq` (run 2): rewrites a user could try
+//!   instead of `!=` on pointers: `p.addr() != end.addr()`,
+//!   `p as usize != end as usize`, and `core::ptr::eq`.
 
 /// # Safety
 /// `begin..=end` lies in one allocation and `end` is reachable from `begin`.
@@ -59,4 +62,39 @@ pub unsafe fn walk_n(begin: *const u64, n: usize) -> *const u64 {
         i += 1;
     }
     p
+}
+
+/// Run 2: compare addresses through `addr()`.
+///
+/// # Safety
+/// As for `distance_by_walk`.
+pub unsafe fn distance_by_addr(begin: *const u64, end: *const u64) -> usize {
+    let mut p = begin;
+    let mut n = 0usize;
+    while p.addr() != end.addr() {
+        // SAFETY: p < end inside one allocation.
+        p = unsafe { p.add(1) };
+        n = n.wrapping_add(1);
+    }
+    n
+}
+
+/// Run 2: compare addresses through `as usize` casts.
+///
+/// # Safety
+/// As for `distance_by_walk`.
+pub unsafe fn distance_by_cast(begin: *const u64, end: *const u64) -> usize {
+    let mut p = begin;
+    let mut n = 0usize;
+    while p as usize != end as usize {
+        // SAFETY: p < end inside one allocation.
+        p = unsafe { p.add(1) };
+        n = n.wrapping_add(1);
+    }
+    n
+}
+
+/// Run 2: `core::ptr::eq`.
+pub fn ptr_eq(a: *const u64, b: *const u64) -> bool {
+    core::ptr::eq(a, b)
 }

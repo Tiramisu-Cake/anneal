@@ -18,7 +18,8 @@
 //! (trusted/rustc-capture/src/capture/driver.rs). Whether
 //! `min_specialization` counts as internal, and how `default fn` resolves,
 //! was not clear from the code. This crate leaves out the `rustc_*`
-//! attribute to isolate `min_specialization` + `default fn`.
+//! attribute to isolate `min_specialization` + `default fn`; probe 09b adds
+//! the SmallSort marker-trait shape.
 //!
 //! Cases (see probe.sh):
 //! - `no-flag`: default flags;
@@ -39,7 +40,10 @@ impl<T> Threshold for T {
     }
 }
 
-impl<T: Copy> Threshold for T {
+// Run 1 used `impl<T: Copy>`; rustc refuses that under `min_specialization`
+// ("cannot specialize on trait `Copy`"). A concrete type is always
+// applicable.
+impl Threshold for u64 {
     fn threshold() -> usize {
         32
     }

@@ -14,5 +14,8 @@ ch8_case ne-loop-tb Cargo.toml "$CH8_STUBS/v2" --select distance_by_walk \
   --experimental-tree-borrows
 ch8_case control Cargo.toml "$CH8_STUBS/v2" --select walk_n
 ch8_case eval-lemma Cargo.toml proof-eval --select walk_n
+ch8_case ne-addr Cargo.toml "$CH8_STUBS/v2" --select distance_by_addr
+ch8_case ne-cast Cargo.toml "$CH8_STUBS/v2" --select distance_by_cast
+ch8_case ptr-eq Cargo.toml "$CH8_STUBS/v2" --select ptr_eq
 ch8_case ne-loop Cargo.toml "$CH8_STUBS/v2" --select distance_by_walk
 ch8_finish ne-loop

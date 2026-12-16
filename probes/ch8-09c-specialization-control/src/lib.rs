@@ -12,7 +12,7 @@ pub trait Threshold {
     fn threshold() -> usize;
 }
 
-impl<T: Copy> Threshold for T {
+impl Threshold for u64 {
     fn threshold() -> usize {
         32
     }
