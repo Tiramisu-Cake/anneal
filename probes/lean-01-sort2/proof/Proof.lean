@@ -59,7 +59,8 @@ public theorem verify : Expected.claim := by
       subst body
       refine ⟨found, rfl, ?_⟩
       intro args valid _
-      obtain ⟨a, b, rfl⟩ := argsMatch valid
+      let ⟨a, b, hArgs⟩ := argsMatch valid
+      rw [hArgs]
       exact (checked a b).1
     | succ id => cases found
   · exact fun a b => (checked a b).2
