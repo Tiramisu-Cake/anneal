@@ -1,0 +1,175 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+name: Ch8 probes
+
+on:
+  push:
+    branches: ['probe/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ch8-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      ANNEAL_TOOLCHAIN_TAG: anneal-toolchain-30f745ebcf00-1f7a3997b2e7f11c
+      ANNEAL_TOOLCHAIN_SHA256: 1f7a3997b2e7f11c714de8eec62beb58b4dc035dd7bfa9cfe1bfd5e8e300e37e
+      ANNEAL_TOOLCHAIN_ASSET: anneal-toolchain-linux-x86_64.tar.zst
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space and report resources before installation
+        run: |
+          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+          free -h
+
+      - name: Restore upstream toolchain archive
+        id: toolchain-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/${{ env.ANNEAL_TOOLCHAIN_ASSET }}
+          key: anneal-omnibus-linux-x86_64-${{ env.ANNEAL_TOOLCHAIN_SHA256 }}
+
+      - name: Download upstream archive on cache miss and verify SHA-256
+        env:
+          CACHE_HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+        run: |
+          set -u
+          archive="$RUNNER_TEMP/$ANNEAL_TOOLCHAIN_ASSET"
+          if [[ "$CACHE_HIT" != true ]]; then
+            url="https://github.com/google/anneal/releases/download/$ANNEAL_TOOLCHAIN_TAG"
+            curl --fail --show-error --location --retry 3 \
+              --output "$archive" "$url/$ANNEAL_TOOLCHAIN_ASSET"
+          fi
+          stat --format 'Archive size: %s bytes' "$archive"
+          printf '%s  %s\n' "$ANNEAL_TOOLCHAIN_SHA256" "$archive" | sha256sum --check --strict
+
+      - name: Cache verified upstream archive
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/${{ env.ANNEAL_TOOLCHAIN_ASSET }}
+          key: anneal-omnibus-linux-x86_64-${{ env.ANNEAL_TOOLCHAIN_SHA256 }}
+
+      - name: Build cargo-anneal and install the verified toolchain
+        run: |
+          set -u
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL
+          cargo --version
+          rustc --version
+          cli_root="$RUNNER_TEMP/anneal-cli"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/anneal-cli-target" \
+            cargo install --locked --debug --jobs 2 --path trusted/cargo-anneal \
+              --config 'profile.dev.package.cpufeatures.opt-level=3' \
+              --config 'profile.dev.package.digest.opt-level=3' \
+              --config 'profile.dev.package.sha2.opt-level=3' \
+              --config 'profile.dev.package.zstd-sys.opt-level=3' \
+              --root "$cli_root"
+
+          export XDG_CACHE_HOME="$RUNNER_TEMP/anneal-cache"
+          bundle_info="$RUNNER_TEMP/anneal-bundle.env"
+          (
+            cd "$RUNNER_TEMP"
+            "$cli_root/bin/cargo-anneal" setup --local-archive "$RUNNER_TEMP/$ANNEAL_TOOLCHAIN_ASSET"
+          )
+          python3 -I -B ci/check_bundle_tree.py --discover-single \
+            --cache-root "$XDG_CACHE_HOME" > "$bundle_info"
+          bundle_root=$(sed -n 's/^ANNEAL_TEST_INSTALL_ROOT=//p' "$bundle_info")
+          test -n "$bundle_root"
+          echo "Installed Anneal toolchain: $bundle_root"
+
+          probe_cargo_home="$RUNNER_TEMP/anneal-probe-cargo"
+          mkdir -p "$probe_cargo_home"
+          printf 'XDG_CACHE_HOME=%s\nCARGO_HOME=%s\n' \
+            "$XDG_CACHE_HOME" "$probe_cargo_home" >> "$GITHUB_ENV"
+          printf '%s\n' "$bundle_root/lean/bin" "$bundle_root/rust/bin" \
+            "$cli_root/bin" >> "$GITHUB_PATH"
+
+      - name: Report resources after installation
+        if: ${{ !cancelled() }}
+        run: |
+          df -h
+          free -h
+
+      - name: Verify upstream scalar positive control
+        run: |
+          set -u
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL
+          logs="$GITHUB_WORKSPACE/probe-logs"
+          mkdir -p "$logs"
+          control=$(mktemp -d "$RUNNER_TEMP/anneal-control.XXXXXX")
+          cp trusted/cargo-anneal/assets/scalar/{lib.rs,Spec.lean,Proof.lean,request.json} "$control"
+          cd "$control"
+          # Match the accepted fixture in ci/probe_alpha.py.
+          timeout --kill-after=10s 240 cargo anneal verify --request request.json \
+            --receipt-out receipt.json 2>&1 | tee "$logs/positive-control.txt"
+          jq -e '.status == "selected_unit_verified" and .taint_reasons == [] and
+            .scope == {kind: "selected_unit", roots: ["zero"]}' receipt.json
+
+      - name: Run probes
+        run: |
+          set -u
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL
+          export LC_ALL=C
+          shopt -s nullglob
+          logs="$GITHUB_WORKSPACE/probe-logs"
+          mkdir -p "$logs"
+
+          markdown_cell() {
+            printf '%s' "$1" | tr '\r\n' ' ' | sed \
+              -e 's/&/\&amp;/g' -e 's/|/\&#124;/g' \
+              -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          }
+
+          {
+            printf '| Probe | Exit code | Duration | Last diagnostic |\n'
+            printf '| --- | ---: | ---: | --- |\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for script in probes/*/probe.sh; do
+            [[ -f "$script" ]] || continue
+            dir=${script%/probe.sh}
+            name=${dir##*/}
+            log="$logs/$name.log"
+            started=$SECONDS
+            code=0
+            (
+              cd -- "$dir" || exit
+              exec timeout --kill-after=10s 1800 bash ./probe.sh
+            ) > "$log" 2>&1 || code=$?
+            elapsed=$((SECONDS - started))
+            diagnostic=$(awk 'tolower($0) ~ /error|unsupported|refus/ {last = $0}
+              END {print last}' "$log")
+            printf '| <code>%s</code> | %d | %d s | <code>%s</code> |\n' \
+              "$(markdown_cell "$name")" "$code" "$elapsed" \
+              "$(markdown_cell "${diagnostic:-—}")" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload probe logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: probe-logs
+          path: probe-logs/
+          retention-days: 30
+          if-no-files-found: ignore
