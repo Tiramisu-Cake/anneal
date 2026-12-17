@@ -133,16 +133,30 @@ private theorem useU32 {tys : List MirTy} {slots : List LocalSlot}
       .ok (v, slots, mem) := by
   simp only [evalRvalueV2, evalOperandToSlotV2, hRead] <;> rfl
 
-private theorem compare {tys : List MirTy} {slots slots1 slots2 : List LocalSlot}
-    {mem mem1 mem2 : MemoryState} {lhs rhs : Operand} {lv rv : Val}
-    {answer : Bool} {tables : List VTableDesc}
-    (hL : evalPrimitiveOperandV2 tys slots mem lhs = .ok (lv, slots1, mem1))
-    (hR : evalPrimitiveOperandV2 tys slots1 mem1 rhs = .ok (rv, slots2, mem2))
-    (hLt : evalBinOp .lt lv rv = .ok (.bool answer)) :
-    evalRvalueV2 tys slots mem .bool (.binaryOp .lt lhs rhs) tables =
-      .ok (.bool answer, slots2, mem2) := by
-  change evalBinaryOpNonOffsetV2 tys slots mem .bool .lt lhs rhs = _
-  simp only [evalBinaryOpNonOffsetV2, hL, hR, hLt]
+private theorem comparisonStep {p : Program} {body : Body} {bb : BasicBlock}
+    {defId : DefId} {b i : Nat} {lid : LocalId}
+    {slots slots1 slots2 slots3 : List LocalSlot}
+    {cm : CallerMemory} {mem mem1 mem2 mem3 : MemoryState}
+    {lhs rhs : Operand} {lv rv : Val} {answer : Bool}
+    (hBody : Trusted.MirSemantics.getElem? p.bodies defId = some body)
+    (hBB : Trusted.MirSemantics.getElem? body.basicBlocks b = some bb)
+    (hStmt : Trusted.MirSemantics.getElem? bb.statements i =
+      some (.assign ⟨lid, []⟩ (.binaryOp .lt lhs rhs)))
+    (hTy : placeStaticTyV2 body.locals ⟨lid, []⟩ = some .bool)
+    (hLt : evalBinOp .lt lv rv = .ok (.bool answer))
+    (hL : evalPrimitiveOperandV2 body.locals slots mem lhs =
+      .ok (lv, slots1, mem1))
+    (hR : evalPrimitiveOperandV2 body.locals slots1 mem1 rhs =
+      .ok (rv, slots2, mem2))
+    (hWrite : writePlaceDestV2 slots2 mem2 (.local lid) .bool (.bool answer) =
+      .ok (slots3, mem3)) :
+    evalStepV2 p (stateV2 (frameV2 defId b i slots) cm mem) =
+      .step (stateV2 (frameV2 defId b (i + 1) slots3) cm mem3) := by
+  have hRv : evalRvalueV2 body.locals slots mem .bool (.binaryOp .lt lhs rhs)
+      body.vtables = .ok (.bool answer, slots2, mem2) := by
+    change evalBinaryOpNonOffsetV2 body.locals slots mem .bool .lt lhs rhs = _
+    simp only [evalBinaryOpNonOffsetV2, hL, hR, hLt]
+  exact evalStepV2_assign_local hBody hBB hStmt hTy hRv hWrite
 
 private noncomputable def entry := entryProgForBody Captured.program 0
 
@@ -151,6 +165,7 @@ private noncomputable def start (cm : CallerMemory) (a b c : BitVec 128) :=
     (initLocalsLoop Captured.body_0 [Spec.arrayVal (a, b, c)] 0
       Captured.body_0.locals)) cm (entryMemoryWithCaller cm)
 
+set_option maxHeartbeats 1000000 in
 private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm = true)
     (a b c : BitVec 128) (ha : a.toNat < intWidthModulus .i32)
     (hb : b.toNat < intWidthModulus .i32) (hc : c.toNat < intWidthModulus .i32) :
@@ -167,12 +182,17 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
     have opCB := Anneal.AiPcc.evalBinOp_uint_lt (w := .i32)
       (b1 := c) (b2 := b) hc hb
     rw [hCB] at opCB
-    -- Resolve the comparison before reflexive step reduction can leave a
-    -- symbolic discriminator in the next block's switch.
+    -- Match the captured comparison statement before reducing its operands.
     repeat (first
       | refine runsV2_step (by
-          exact evalStepV2_assign_local (body := Captured.body_0)
-            rfl rfl rfl rfl (compare rfl rfl opCB) rfl) ?_
+          refine comparisonStep (body := Captured.body_0)
+            rfl ?_ ?_ ?_ opCB ?_ ?_ ?_
+          · rfl
+          · rfl
+          · rfl
+          · rfl
+          · rfl
+          · rfl) ?_
       | refine runsV2_step (by rfl) ?_
       | refine runsV2_step (by
           exact ArrayStep.assign (body := Captured.body_0)
