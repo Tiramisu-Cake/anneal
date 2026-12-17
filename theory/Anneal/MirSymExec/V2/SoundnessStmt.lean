@@ -1127,7 +1127,17 @@ private theorem symArrayLocal?_concretize {args : List Val}
       cases sl with
       | dead | uninit _ | partialTuple _ => cases hArray
       | val sv =>
-        cases sv <;> first | exact nomatch hArray | (cases hArray; rfl)
+        cases sv with
+        | array ys =>
+          change some ys = some xs at hArray
+          cases hArray
+          first | rfl | exact hSlot
+        | arg _ | conc _ | boolNot _ | unOp _ _ | binOp _ _ _ | intCast _ _
+        | projField _ _ | projIndex _ _ _ | intToBytes _ _ _ _
+        | intFromBytes _ _ _ _ | tuple _ | structVal _ _ | ptrAdd _ _ _ _
+        | load _ _ _ | ptrToPtr _ _ _ | sliceLen _ | discriminant _ _ _
+        | sliceConstElemPtr _ _ _ _ _ _ | sliceDynElemPtr _ _ _ _ =>
+          cases hArray
   let ⟨sl, hSl, hSlot⟩ := binTreeToListMapOpt_get? hWf hConc hGet
   dsimp only [SymSlotV2.concretizeFrom] at hSl
   rw [SymValV2.evalFrom_array] at hSl
@@ -1176,7 +1186,18 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
       | none => rw [hTy] at hTyOpt; cases hTyOpt
       | some ty =>
         rw [hTy] at hTyOpt
-        cases ty <;> first | exact nomatch hTyOpt | (cases hTyOpt; rfl)
+        change asArrayTy? ty = some (elem, len) at hTyOpt
+        cases ty with
+        | array elem' len' =>
+          change some (elem', len') = some (elem, len) at hTyOpt
+          cases hTyOpt
+          first | rfl | exact hTy
+        | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
+        | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _ | rangeTo _
+        | rangeFrom _ | range _ | option _ | struct_ _ _ | union_ _ _
+        | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
+        | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _
+        | fnPtr _ | unsafeCell _ | atomic _ | unsupported => cases hTyOpt
     have hCopy : isMemoryCopyReprTyV2 elem = false := by
       cases hCopy : isMemoryCopyReprTyV2 elem with
       | false => rfl
@@ -1200,6 +1221,8 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
           | none => rw [hArr1] at hStep; cases hStep
           | some xs =>
             rw [hArr1] at hStep
+            change (if Nat.beq xs.length len = true then _ else _) =
+              (Except.ok (f', obs) : Except SymErrV2 _) at hStep
             have hLen : Nat.beq xs.length len = true := by
               cases hLen : Nat.beq xs.length len with
               | false => rw [hLen, ite_bool_false rfl] at hStep; cases hStep
@@ -1208,11 +1231,16 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
             cases hSetElem : symSetElem? xs i sv with
             | none => rw [hSetElem] at hStep; cases hStep
             | some xs' =>
-              rw [hSetElem] at hStep
+              rw [hSetElem] at hStep; dsimp only at hStep
               cases hSetSlot : binTreeSet? locals1 lid (.val (.array xs')) with
               | none => rw [hSetSlot] at hStep; cases hStep
               | some locals2 =>
-                rw [hSetSlot] at hStep; cases hStep
+                rw [hSetSlot] at hStep
+                change Except.ok ({ f with
+                    stmtIdx := f.stmtIdx + 1
+                    locals := locals2 }, appendObs rvObs [.checkVal sv elem]) =
+                  (Except.ok (f', obs) : Except SymErrV2 _) at hStep
+                cases hStep
                 let ⟨hRvObs, hChkObs⟩ :=
                   symObligationsHoldV2_appendObs.mp hObs
                 let ⟨v, hEv, hCheck⟩ := hChkObs.1
@@ -1225,11 +1253,16 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
                   symArrayLocal?_concretize hWf1 hConc1 hArr1
                 let ⟨_, vs', hGet, hSet, hEvs'⟩ :=
                   evalSymValsV2From_setElem? hEv hEvs hSetElem
+                have hEvNew : (SymValV2.array xs').evalFrom args base =
+                    some (.array vs') := by
+                  rw [SymValV2.evalFrom_array, hEvs']
                 have hNew :
                     (SymSlotV2.val (.array xs')).concretizeFrom args base =
                       some (.immediate (some (.array vs'))) := by
-                  dsimp only [SymSlotV2.concretizeFrom]
-                  rw [SymValV2.evalFrom_array, hEvs']
+                  change (match (SymValV2.array xs').evalFrom args base with
+                    | some v' => some (LocalSlot.immediate (some v'))
+                    | none => none) = _
+                  rw [hEvNew]
                 let ⟨ls2, hSetLs, hConc2, hWf2⟩ :=
                   binTreeToListMapOpt_set? hWf1 hConc1 hSetSlot hNew
                 let proj := [ProjectionElem.constantIndex off minLen fromEnd]
@@ -1238,23 +1271,39 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
                     placeStaticTyV2 body.locals ⟨lid, proj⟩ = some elem := by
                   dsimp only [proj, placeStaticTyV2, placeProjectedTyV2]
                   rw [hTy] <;> rfl
+                have hValid : validatePlaceProjV2 (.array elem len) proj =
+                    .ok elem := by
+                  change (match constantIndexOffset len off minLen fromEnd with
+                    | .ok _ => validatePlaceProjV2 elem []
+                    | .error k => Except.error k) = _
+                  rw [hOff] <;> dsimp only [validatePlaceProjV2] <;> rfl
                 have hDest :
                     resolvePlaceDestV2 body.locals ls memState ⟨lid, proj⟩
                       elem = .ok dest := by
                   dsimp only [proj, dest, resolvePlaceDestV2,
                     resolveIndexProjsV2, consResolvedProjV2]
                   rw [hTy, hSlot0]
-                  dsimp only [validatePlaceProjV2]
-                  rw [hOff]; dsimp only [validatePlaceProjV2]
-                  rw [mirTy_beq_refl] <;> rfl
+                  change (match validatePlaceProjV2 (.array elem len) proj with
+                    | .ok ty =>
+                      if !MirTy.beq ty elem then
+                        Except.error FaultKind.unsupported
+                      else Except.ok dest
+                    | .error k => Except.error k) = Except.ok dest
+                  rw [hValid]; dsimp only
+                  rw [mirTy_beq_refl elem] <;> rfl
                 have hVsLen := (evalSymValsV2From_length hEvs).trans
                   (Nat.eq_of_beq_eq_true hLen)
-                have hWrite := writePlaceDestV2_immediate_array_index_ok
-                  (mem := memState) hCheck hSlot1 hVsLen hOff hGet hSet hSetLs
+                have hWrite : writePlaceDestV2 ls1 memState dest elem v =
+                    .ok (ls2, memState) :=
+                  writePlaceDestV2_immediate_array_index_ok hCheck hSlot1
+                    hVsLen hOff hGet hSet hSetLs
                 have hHaz : checkAssignCopyHazardV2 body.locals ls memState
                     dest elem (.use op) = .ok () := by
-                  cases op <;> first | rfl |
-                    (dsimp only [checkAssignCopyHazardV2]; rw [hCopy])
+                  cases op with
+                  | constant _ => rfl
+                  | copy _ | move _ =>
+                    dsimp only [checkAssignCopyHazardV2]
+                    rw [hCopy] <;> rfl
                 refine ⟨memState, ls2, hMem, hWf2, hConc2, rfl, rfl, rfl, ?_⟩
                 rw [evalStepV2_stmt hBody hBB hStmt]
                 dsimp only [evalStatementV2]
@@ -1681,9 +1730,19 @@ theorem symStepStmtWithTreesV2_sound {p : Program} {body : Body}
           cases rest with
           | cons _ _ => cases hStep
           | nil =>
-            cases rv <;> first | exact nomatch hStep |
+            cases rv with
+            | use op =>
               exact symStepStmt_arrayIndex_sound hBody hBB hStmt hMem
                 hWf hConc hStep hObs
+            | binaryOp _ _ _ | unaryOp _ _ | cast _ _ _ | discriminant _
+            | useRetag _ | ref _ _ | addressOf _ _ | fakeAddressOf _
+            | aggregateTuple _ | aggregateArray _ _ | repeat_ _ _ _
+            | aggregateRangeTo _ _ | aggregateRangeFrom _ _
+            | aggregateRange _ _ _ | aggregateOption _ _ _
+            | aggregateStruct _ _ | aggregateUnion _ _ _
+            | aggregateRawPtr _ _ _ _ | aggregateAdtEnum _ _ _
+            | aggregateOrdering _ | reifyFnPtr _ _ _ | unsupported =>
+              cases hStep
         | field _ _ | subslice _ _ _ | downcast _
         | index _ | unsupported =>
           cases hStep
