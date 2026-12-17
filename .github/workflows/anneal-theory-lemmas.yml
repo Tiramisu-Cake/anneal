@@ -1,0 +1,79 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+name: Anneal theory lemmas
+
+on:
+  push:
+    branches: [probe/theory-lemmas]
+
+permissions:
+  contents: read
+
+jobs:
+  theory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_TARGET_DIR: ${{ runner.temp }}/anneal-target
+      ANNEAL_COMPILE_WORKERS: 4
+      LEAN_MEMORY_LIMIT_MIB: 2048
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust and Lean
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          asset=lean-4.35.0-linux.tar.zst
+          digest=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
+          url=https://github.com/leanprover/lean4/releases/download/v4.35.0
+          curl --fail --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/$asset" "$url/$asset"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/$asset" |
+            sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/lean"
+          tar --zstd -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/lean" \
+            --strip-components=1
+          rm -- "$RUNNER_TEMP/$asset"
+          printf '%s\n' "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+
+      - name: Check repository hygiene and bundle freshness
+        run: |
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN
+          python3 -I -B ci/checks/preflight.py \
+            --work-dir "$GITHUB_WORKSPACE" --validate-only
+          sha256sum --check --strict trusted/root-manifest.sha256
+          ci/check_todo.sh
+          cargo run --locked -p cargo-anneal --example regenerate_bundle -- \
+            --root "$GITHUB_WORKSPACE" --check
+
+      - name: Run Pass 1 preflight, compilation and kernel replay
+        run: |
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN
+          cargo build --release --locked -p anneal-audit
+          "$CARGO_TARGET_DIR/release/anneal-audit" \
+            --lean "$RUNNER_TEMP/lean/bin/lean" --anneal-root "$GITHUB_WORKSPACE" \
+            --no-olean-cache --pass1-scope trusted-and-canary \
+            --changed-file theory/Anneal/AiPcc/MirBridge.lean \
+            --changed-file theory/Anneal/MirTotal/Ops.lean \
+            --changed-file theory/Anneal/MirWp/CanariesV2.lean \
+            --changed-file theory/Anneal/MirWp/V2Memory/InitPlaces.lean
+
+      - name: Build the source bundle
+        run: |
+          unset ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN
+          python3 -I -B ci/prebuild_bundled_oleans.py \
+            --anneal-root "$GITHUB_WORKSPACE" \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
+            --output-dir "$RUNNER_TEMP/anneal-bundle" --jobs 4
