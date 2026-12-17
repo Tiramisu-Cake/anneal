@@ -2498,7 +2498,7 @@ theorem readPlaceV2_copy_immediate_array_index {bodyLocals : List MirTy}
       .ok [.constantIndex i (i + 1) false] := by
     simp only [resolveIndexProjsV2, hIndex, consResolvedProjV2]
   have hMin : Nat.ble (i + 1) len = true :=
-    Nat.ble_eq_true_of_le (Nat.succ_le_of_lt hBounds)
+    Nat.ble_eq_true_of_le (by omega)
   have hOff : constantIndexOffset len i (i + 1) false = .ok i := by
     simp only [constantIndexOffset, hMin, blt_true_of_lt hBounds,
       Bool.not_true, ite_bool_false rfl]
