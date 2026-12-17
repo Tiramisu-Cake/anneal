@@ -2616,7 +2616,7 @@ theorem writePlaceDestV2_immediate_array_index_ok
   have hUpdate : updateValAtProjV2 (.array elem len) (.array vs)
       [.constantIndex off minLen fromEnd] val = .ok (.array vs') := by
     simp only [updateValAtProjV2, hLen, Nat.beq_refl, hOff, hGet, hCheck,
-      Bool.not_true, ite_bool_false rfl, if_pos True.intro, hSet]
+      Bool.not_true, ite_bool_false rfl, ite_bool_true rfl, hSet]
   simp only [writePlaceDestV2, hCheck, hSlot, hUpdate, hSetSlot,
     Bool.not_true, ite_bool_false rfl] <;> rfl
 
