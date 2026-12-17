@@ -196,8 +196,9 @@ body types (`0` `._unsafe_rec`, `0` `_sparseCasesOn`). -/
                       | some xs' =>
                         match binTreeSet? locals1 lid (.val (.array xs')) with
                         | some locals2 =>
-                          .ok ({ f with stmtIdx := f.stmtIdx + 1,
-                                  locals := locals2 },
+                          .ok ({ f with
+                                stmtIdx := f.stmtIdx + 1,
+                                locals := locals2 },
                             appendObs rvObs [.checkVal sv elem])
                         | none => .error (.unsupportedStmt stmt)
                       | none => .error (.unsupportedStmt stmt)
