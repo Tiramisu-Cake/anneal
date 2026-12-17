@@ -15,9 +15,9 @@ public import Anneal.MirSymExec.V2.Canaries.Common
 /-!
 # Wire-Codec & Checked-Arithmetic Canaries (`Anneal.MirSymExec.V2.Canaries.CodecAndArith`)
 
-Exercises little- and big-endian byte codec encoding/decoding, tuple/cast/shift
-bit-packing, overflow-checked arithmetic with partial-tuple moves, and
-fail-closed unsupported-operation negative canaries (Canaries 6–9, 17).
+Exercises little- and big-endian byte codecs, immediate array updates,
+tuple/cast/shift bit-packing, overflow-checked arithmetic with partial-tuple
+moves, and fail-closed unsupported operations (Canaries 6–9, 17).
 -/
 
 public section
@@ -255,6 +255,38 @@ theorem canary_encode_header_verified (q : Query)
           (refsValidInMem_array_int _ .i8 false 12 outBytes)
           (spansPairwiseDisjoint_array_int _ .i8 false 12 outBytes) rfl)
       exact ⟨t, l, f, rfl, hRes⟩
+
+/-! ## Immediate Array Element Assignments -/
+
+private def arrayUpdateBody (firstProj : ProjectionElem) : Body :=
+  mkCanaryBody "canary::array_update"
+    [arr4Ty, u8Ty, u8Ty, u8Ty, u8Ty, .rawPtr .shared u8Ty, .int .isize false] 6
+    [ { statements :=
+          [ .assign ⟨0, []⟩ (.aggregateArray u8Ty
+              [.copy ⟨1, []⟩, .copy ⟨2, []⟩, .copy ⟨3, []⟩, .copy ⟨4, []⟩])
+          , .assign ⟨0, [firstProj]⟩ (.use (.copy ⟨5, [.deref]⟩))
+          , .assign ⟨0, [.constantIndex 3 4 true]⟩
+              (.use (.copy ⟨0, [.constantIndex 2 4 false]⟩)) ]
+        terminator := .return_ } ]
+
+/-- Writes to cells 0 and 1 count from opposite ends of the array. The tree
+checks the load before its result and preserves the last two cells. -/
+private theorem canary_array_update_tree :
+    let body := arrayUpdateBody (.constantIndex 0 4 false)
+    let loaded := SymValV2.load .entry (.arg 4) u8Ty
+    symExecTreeV2 body SymCutConfigV2.empty 5 (initSymFrameV2 0 body) [] =
+      .ok (.ret arr4Ty (.array [loaded, .arg 2, .arg 2, .arg 3])
+        [ .checkVal (.arg 0) u8Ty, .checkVal (.arg 1) u8Ty
+        , .checkVal (.arg 2) u8Ty, .checkVal (.arg 3) u8Ty
+        , .checkVal (.array [.arg 0, .arg 1, .arg 2, .arg 3]) arr4Ty
+        , .readable .entry (.arg 4) u8Ty, .checkVal loaded u8Ty
+        , .checkVal (.arg 2) u8Ty ] .entry) := rfl
+
+private theorem canary_array_update_dynamic_index_unsupported :
+    let body := arrayUpdateBody (.index 6)
+    symExecTreeV2 body SymCutConfigV2.empty 5 (initSymFrameV2 0 body) [] =
+      .error (.unsupportedStmt (.assign ⟨0, [.index 6]⟩
+        (.use (.copy ⟨5, [.deref]⟩)))) := rfl
 
 /-! ## Canary 7: Decoder (`from_le_bytes`, `.field`, `.cast`, `.binaryOp`) -/
 
