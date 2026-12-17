@@ -70,8 +70,6 @@ jobs:
           "$CARGO_TARGET_DIR/release/anneal-audit" \
             --lean "$RUNNER_TEMP/lean/bin/lean" --anneal-root "$GITHUB_WORKSPACE" \
             --no-olean-cache --pass1-scope trusted-and-canary \
-            --changed-file theory/Anneal/AiPcc/MirBridge.lean \
-            --changed-file theory/Anneal/MirTotal/Ops.lean \
             --changed-file theory/Anneal/MirWp/CanariesV2.lean \
             --changed-file theory/Anneal/MirWp/V2Memory/InitPlaces.lean
 

@@ -2498,7 +2498,7 @@ theorem readPlaceV2_copy_immediate_array_index {bodyLocals : List MirTy}
       .ok [.constantIndex i (i + 1) false] := by
     simp only [resolveIndexProjsV2, hIndex, consResolvedProjV2]
   have hMin : Nat.ble (i + 1) len = true :=
-    Nat.ble_eq_true_of_le (by omega)
+    Nat.ble_eq_true_of_le (Nat.succ_le_of_lt hBounds)
   have hOff : constantIndexOffset len i (i + 1) false = .ok i := by
     simp only [constantIndexOffset, hMin, blt_true_of_lt hBounds,
       Bool.not_true, ite_bool_false rfl]
@@ -2594,9 +2594,10 @@ theorem writePlaceDestV2_immediate_ok {locals locals' : List LocalSlot}
   dsimp only
   rw [hSet]
 
-/-- Write a validated value to a cell of an immediate array after resolving
-the index projection. The store replaces the array slot and preserves
-memory. -/
+/-- Write a validated value to an immediate array through a resolved
+`.constantIndex` projection. The offset check uses the projection's minimum
+length and handles offsets from either end. The store replaces the array
+slot and preserves memory. -/
 theorem writePlaceDestV2_immediate_array_index_ok
     {locals locals' : List LocalSlot} {mem : MemoryState} {lid : LocalId}
     {elem : MirTy} {len off minLen i : Nat} {fromEnd : Bool}

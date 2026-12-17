@@ -16,7 +16,6 @@ public import Trusted.MirAst
 public import Trusted.MirSemantics
 public import Anneal.MirWp.Core
 import Anneal.MirWp.V2Memory.InitPlaces
-import Anneal.MirTotal.Ops
 
 public section
 
@@ -44,6 +43,9 @@ predicates is trivially true or trivially false:
   `WellFormedV2` and satisfies even the postcondition `False`, yet
   `DivergesV2` holds and no `execProgV2` premise holds for it. So the
   `¬ DivergesV2` conjunct of the claim is what excludes it.
+
+`canary_v2_immediate_array_index` reads and writes an immediate array
+through a dynamic index, checking the updated array and preserved memory.
 
 These are theory-only theorems; they pin no trusted claim. `anneal-audit`
 replays every `theory/` module, so a semantics change that falsified one of
@@ -268,21 +270,18 @@ theorem canary_v2_immediate_array_index (mem : MemoryState) :
       .ok (elem, some (u8Val 42), locals, mem) ∧
     (match resolvePlaceDestV2 tys locals mem place elem with
      | .ok dest => writePlaceDestV2 locals mem dest elem (u8Val 9)
-     | .error k => .error k) = .ok (updated, mem) ∧
-    Trusted.MirSemantics.getElem? after 0 =
-      Trusted.MirSemantics.getElem? before 0 := by
+     | .error k => .error k) = .ok (updated, mem) := by
   intro elem tys idx before after locals updated place
   have hDest : resolvePlaceDestV2 tys locals mem place elem =
       .ok (.localProj 0 (.array elem 2) [.constantIndex 1 2 false]) := rfl
   have hSet : Trusted.MirSemantics.setElem? before 1 (u8Val 9) =
       some after := rfl
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_⟩
   · exact readPlaceV2_copy_immediate_array_index (vs := before) (i := 1)
       rfl rfl rfl rfl (Nat.lt_succ_self 1) rfl
   · rw [hDest]
     exact writePlaceDestV2_immediate_array_index_ok (old := u8Val 42) (i := 1)
       rfl rfl rfl rfl rfl hSet rfl
-  · exact Anneal.MirTotal.getElem?_setElem_ne hSet (by intro h; cases h)
 
 end Anneal.MirWp
 

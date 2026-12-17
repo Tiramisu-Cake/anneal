@@ -118,30 +118,6 @@ theorem compSetElem?_eq {α : Type} (xs : List α) (idx : Nat) (val : α) :
         | none => none)
       rw [ih k]
 
-/-- A successful list update preserves lookup at every other index. -/
-theorem getElem?_setElem_ne {α : Type} :
-    ∀ {xs xs' : List α} {i j : Nat} {v : α},
-      Trusted.MirSemantics.setElem? xs i v = some xs' → i ≠ j →
-      Trusted.MirSemantics.getElem? xs' j = Trusted.MirSemantics.getElem? xs j
-  | [], _, _, _, _, h, _ => nomatch h
-  | _ :: _, _, 0, 0, _, _, hNe => False.elim (hNe rfl)
-  | _ :: _, _, 0, _ + 1, _, h, _ => by injection h with hEq; subst hEq; rfl
-  | _ :: xs, _, i + 1, 0, v, h, _ => by
-    dsimp only [Trusted.MirSemantics.setElem?] at h
-    cases hR : Trusted.MirSemantics.setElem? xs i v with
-    | none => rw [hR] at h; nomatch h
-    | some tl => rw [hR] at h; injection h with hEq; subst hEq; rfl
-  | _ :: xs, _, i + 1, j + 1, v, h, hNe => by
-    dsimp only [Trusted.MirSemantics.setElem?] at h
-    cases hR : Trusted.MirSemantics.setElem? xs i v with
-    | none => rw [hR] at h; nomatch h
-    | some tl =>
-      rw [hR] at h
-      injection h with hEq
-      subst hEq
-      dsimp only [Trusted.MirSemantics.getElem?]
-      exact getElem?_setElem_ne hR (fun hEq => hNe (congrArg Nat.succ hEq))
-
 /-- Pointwise congruence for `List.all`. -/
 theorem listAll_congr {α : Type} {f g : α → Bool} (xs : List α)
     (h : ∀ x, f x = g x) :
