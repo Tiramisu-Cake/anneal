@@ -224,7 +224,8 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
               | rfl)
             rfl) ?_)
     refine runsV2_done (by
-      apply evalStepV2_return_entry_ok (body := Captured.body_0) validMem <;> rfl) rfl
+      apply evalStepV2_return_entry_ok (body := Captured.body_0)
+        (retTy := .array (.int .i32 false) 3) validMem <;> rfl) rfl
 
 private theorem checked (q : Query) (valid : ValidEntryArgsV2 Captured.body_0 q) :
     WellFormedV2 entry q ∧ Spec.specifiesQuery Captured.program q := by
