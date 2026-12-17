@@ -11,6 +11,7 @@ prelude
 public import Expected
 import ArrayStep
 import Anneal.AiPcc.MirBridge
+import Anneal.MirWp.ProofErgonomics
 
 namespace Proof
 
@@ -133,30 +134,24 @@ private theorem useU32 {tys : List MirTy} {slots : List LocalSlot}
       .ok (v, slots, mem) := by
   simp only [evalRvalueV2, evalOperandToSlotV2, hRead] <;> rfl
 
-private theorem comparisonStep {p : Program} {body : Body} {bb : BasicBlock}
-    {defId : DefId} {b i : Nat} {lid : LocalId}
-    {slots slots1 slots2 slots3 : List LocalSlot}
-    {cm : CallerMemory} {mem mem1 mem2 mem3 : MemoryState}
-    {lhs rhs : Operand} {lv rv : Val} {answer : Bool}
-    (hBody : Trusted.MirSemantics.getElem? p.bodies defId = some body)
-    (hBB : Trusted.MirSemantics.getElem? body.basicBlocks b = some bb)
-    (hStmt : Trusted.MirSemantics.getElem? bb.statements i =
-      some (.assign ⟨lid, []⟩ (.binaryOp .lt lhs rhs)))
-    (hTy : placeStaticTyV2 body.locals ⟨lid, []⟩ = some .bool)
-    (hLt : evalBinOp .lt lv rv = .ok (.bool answer))
-    (hL : evalPrimitiveOperandV2 body.locals slots mem lhs =
-      .ok (lv, slots1, mem1))
-    (hR : evalPrimitiveOperandV2 body.locals slots1 mem1 rhs =
-      .ok (rv, slots2, mem2))
-    (hWrite : writePlaceDestV2 slots2 mem2 (.local lid) .bool (.bool answer) =
-      .ok (slots3, mem3)) :
-    evalStepV2 p (stateV2 (frameV2 defId b i slots) cm mem) =
-      .step (stateV2 (frameV2 defId b (i + 1) slots3) cm mem3) := by
-  have hRv : evalRvalueV2 body.locals slots mem .bool (.binaryOp .lt lhs rhs)
-      body.vtables = .ok (.bool answer, slots2, mem2) := by
-    change evalBinaryOpNonOffsetV2 body.locals slots mem .bool .lt lhs rhs = _
-    simp only [evalBinaryOpNonOffsetV2, hL, hR, hLt]
-  exact evalStepV2_assign_local hBody hBB hStmt hTy hRv hWrite
+private theorem comparisonDiscriminator {b c : BitVec 128} {answer : Bool}
+    (hCmp : evalBinOp .lt (Spec.u32 c) (Spec.u32 b) = .ok (.bool answer)) :
+    decide (decodeScalar ⟨.i32, false, c⟩ < decodeScalar ⟨.i32, false, b⟩) =
+      answer := by
+  change (Except.ok (Val.bool (decide
+    (decodeScalar ⟨.i32, false, c⟩ < decodeScalar ⟨.i32, false, b⟩))) :
+      Except FaultKind Val) = .ok (.bool answer) at hCmp
+  have hVal := Except.ok.inj hCmp
+  injection hVal with hBool
+  exact hBool
+
+private theorem branchOperand {tys : List MirTy} {slots slots' : List LocalSlot}
+    {mem mem' : MemoryState} {discr : Operand} {computed answer : Bool}
+    (hAnswer : computed = answer)
+    (hRead : evalPrimitiveOperandV2 tys slots mem discr =
+      .ok (.bool computed, slots', mem')) :
+    evalPrimitiveOperandV2 tys slots mem discr = .ok (.bool answer, slots', mem') := by
+  rw [hRead, hAnswer]
 
 private noncomputable def entry := entryProgForBody Captured.program 0
 
@@ -182,18 +177,21 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
     have opCB := Anneal.AiPcc.evalBinOp_uint_lt (w := .i32)
       (b1 := c) (b2 := b) hc hb
     rw [hCB] at opCB
-    -- Match the captured comparison statement before reducing its operands.
+    have hAnswer := comparisonDiscriminator (b := b) (c := c) opCB
+    -- The ordinary comparison step leaves a symbolic Bool in the frame.
+    -- Use its proved value when reading the discriminator at the switch.
     repeat (first
-      | refine runsV2_step (by
-          refine comparisonStep (body := Captured.body_0)
-            rfl ?_ ?_ ?_ opCB ?_ ?_ ?_
-          · rfl
-          · rfl
-          · rfl
-          · rfl
-          · rfl
-          · rfl) ?_
       | refine runsV2_step (by rfl) ?_
+      | refine runsV2_step (by
+          refine evalStepV2_switchInt_bool (body := Captured.body_0)
+            rfl ?_ ?_ ?_ ?_ ?_ ?_
+          · rfl
+          · rfl
+          · rfl
+          · rfl
+          · refine branchOperand hAnswer ?_
+            rfl
+          · rfl) ?_
       | refine runsV2_step (by
           exact ArrayStep.assign (body := Captured.body_0)
             rfl rfl rfl rfl rfl
