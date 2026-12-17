@@ -15,6 +15,8 @@ public import Trusted
 public import Trusted.MirAst
 public import Trusted.MirSemantics
 public import Anneal.MirWp.Core
+import Anneal.MirWp.V2Memory.InitPlaces
+import Anneal.MirTotal.Ops
 
 public section
 
@@ -249,6 +251,38 @@ theorem canary_v2_diverges_spin :
         | .fault _ => False) at h_exec
       rw [h_step] at h_exec
       exact ih h_exec
+
+/-- Read and write an immediate array using the index stored in local 1.
+The write preserves the first cell and leaves memory unchanged. -/
+theorem canary_v2_immediate_array_index (mem : MemoryState) :
+    let elem : MirTy := .int .i8 false
+    let tys : List MirTy := [.array elem 2, .int .isize false]
+    let idx : LocalSlot :=
+      .immediate (some (.scalar ⟨.isize, false, BitVec.ofNat 128 1⟩))
+    let before := [u8Val 7, u8Val 42]
+    let after := [u8Val 7, u8Val 9]
+    let locals := [.immediate (some (.array before)), idx]
+    let updated := [.immediate (some (.array after)), idx]
+    let place : Place := ⟨0, [.index 1]⟩
+    readPlaceV2 tys locals mem false place =
+      .ok (elem, some (u8Val 42), locals, mem) ∧
+    (match resolvePlaceDestV2 tys locals mem place elem with
+     | .ok dest => writePlaceDestV2 locals mem dest elem (u8Val 9)
+     | .error k => .error k) = .ok (updated, mem) ∧
+    Trusted.MirSemantics.getElem? after 0 =
+      Trusted.MirSemantics.getElem? before 0 := by
+  intro elem tys idx before after locals updated place
+  have hDest : resolvePlaceDestV2 tys locals mem place elem =
+      .ok (.localProj 0 (.array elem 2) [.constantIndex 1 2 false]) := rfl
+  have hSet : Trusted.MirSemantics.setElem? before 1 (u8Val 9) =
+      some after := rfl
+  refine ⟨?_, ?_, ?_⟩
+  · exact readPlaceV2_copy_immediate_array_index (vs := before) (i := 1)
+      rfl rfl rfl rfl (Nat.lt_succ_self 1) rfl
+  · rw [hDest]
+    exact writePlaceDestV2_immediate_array_index_ok (old := u8Val 42) (i := 1)
+      rfl rfl rfl rfl rfl hSet rfl
+  · exact Anneal.MirTotal.getElem?_setElem_ne hSet (by intro h; cases h)
 
 end Anneal.MirWp
 
