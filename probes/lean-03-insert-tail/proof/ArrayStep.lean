@@ -65,8 +65,8 @@ public theorem writeCell {slots slots' : List LocalSlot} {mem : MemoryState}
         [.constantIndex off minLen fromEnd]) elem v = .ok (slots', mem) := by
   have hUpdate : updateValAtProjV2 (.array elem len) (.array vs)
       [.constantIndex off minLen fromEnd] v = .ok (.array vs') := by
-    simp only [updateValAtProjV2, hLen, hOff, hGet, hVal, hSet,
-      Bool.not_true, ite_bool_false rfl, ite_bool_true rfl] <;> rfl
+    simp only [updateValAtProjV2, hLen, hOff, hGet, hVal, Bool.not_true,
+      ite_bool_false rfl, if_pos True.intro, hSet]
   simp only [writePlaceDestV2, hVal, hSlot, hUpdate, hFrame,
     Bool.not_true, ite_bool_false rfl] <;> rfl
 
