@@ -1,0 +1,14 @@
+{
+  "schema": "anneal-mir-refusal-v1",
+  "cargo_anneal_version": "0.0.0-dev",
+  "target_triple": "x86_64-unknown-linux-gnu",
+  "mir_profile_version": 2,
+  "signal_type": "mir_coverage_refusal",
+  "status": "unsupported",
+  "phase": "capture",
+  "refusal_category": "raw_ptr_comparison",
+  "hint_present": true,
+  "occurrence_count": 6,
+  "workaround_available": false,
+  "workaround_cost_turns": "none"
+}
