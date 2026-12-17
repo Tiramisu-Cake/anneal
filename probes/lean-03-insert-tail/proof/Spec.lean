@@ -26,19 +26,21 @@ def arrayVal (xs : Triple) : Val :=
 def returnedTriple (cm : CallerMemory) (xs : Triple) : TerminalOut :=
   .returned ⟨arrayVal xs, cm⟩
 
-def permutation (a b c : BitVec 128) (out : Triple) : Prop :=
-  out = (a, b, c) ∨ out = (a, c, b) ∨ out = (b, a, c) ∨
-    out = (b, c, a) ∨ out = (c, a, b) ∨ out = (c, b, a)
+def tailPermutation (a b c : BitVec 128) (out : Triple) : Prop :=
+  out = (a, b, c) ∨ out = (a, c, b)
 
 def sorted (xs : Triple) : Prop :=
   xs.1.toNat ≤ xs.2.1.toNat ∧ xs.2.1.toNat ≤ xs.2.2.toNat
+
+def tailSorted (xs : Triple) : Prop := xs.2.1.toNat ≤ xs.2.2.toNat
 
 noncomputable def specifiesQuery (p : Program) (q : Query) : Prop :=
   let entry := entryProgForBody p 0
   ∃ a b c : BitVec 128, ∃ xs : Triple,
     q.args = [arrayVal (a, b, c)] ∧
-    permutation a b c xs ∧
-    (a.toNat ≤ b.toNat → sorted xs) ∧
+    tailPermutation a b c xs ∧
+    tailSorted xs ∧
+    ((a.toNat ≤ b.toNat ∧ a.toNat ≤ c.toNat) ↔ sorted xs) ∧
     BehaviorV2 entry q (returnedTriple q.callerMem xs) ∧
     (¬ DivergesV2 entry q) ∧
     SatisfiesPostV2 entry q (fun out => out = returnedTriple q.callerMem xs)

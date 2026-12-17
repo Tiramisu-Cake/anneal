@@ -23,7 +23,10 @@ private theorem uintBits {v : Val} (h : checkValV2 v (.int .i32 false) = true) :
     ∃ bits : BitVec 128, v = Spec.u32 bits ∧ bits.toNat < intWidthModulus .i32 := by
   have hScalar : ∃ bits : BitVec 128,
       v = Spec.u32 bits ∧ truncateBits .i32 bits = bits := by
-    cases v <;> first | exact checkVal_int_iff.mp h | cases h
+    cases v with
+    | boxPtr _ len => cases len <;> cases h
+    | optionVal val => cases val <;> cases h
+    | _ => first | exact checkVal_int_iff.mp h | cases h
   let ⟨bits, hv, hTr⟩ := hScalar
   refine ⟨bits, hv, ?_⟩
   have hNat := congrArg BitVec.toNat hTr
@@ -40,7 +43,10 @@ private theorem checkedArrayCells {v : Val}
   have hArray : ∃ vs : List Val, v = .array vs ∧
       (Nat.beq vs.length 3 &&
         checkValUniformV2 (fun x => checkValV2 x (.int .i32 false)) vs) = true := by
-    cases v <;> first | exact ⟨_, rfl, h⟩ | cases h
+    cases v with
+    | boxPtr _ len => cases len <;> cases h
+    | optionVal val => cases val <;> cases h
+    | _ => first | exact ⟨_, rfl, h⟩ | cases h
   let ⟨vs, hv, hCheck⟩ := hArray
   have hLen := Nat.eq_of_beq_eq_true (Anneal.AiPcc.bool_and_true_left hCheck)
   have hs := Anneal.AiPcc.bool_and_true_right hCheck
@@ -89,15 +95,12 @@ private theorem checkTriple {a b c : BitVec 128}
   change (checkValV2 (Spec.u32 a) (.int .i32 false) &&
     (checkValV2 (Spec.u32 b) (.int .i32 false) &&
       (checkValV2 (Spec.u32 c) (.int .i32 false) && true))) = true
-  rw [ha, hb, hc]
+  rw [ha, hb, hc] <;> decide
 
 private def result (a b c : BitVec 128) : Spec.Triple :=
   match Nat.blt c.toNat b.toNat with
   | false => (a, b, c)
-  | true =>
-    match Nat.blt c.toNat a.toNat with
-    | false => (a, c, b)
-    | true => (c, a, b)
+  | true => (a, c, b)
 
 private theorem leOfBltFalse {a b : Nat} (h : Nat.blt b a = false) : a ≤ b := by
   apply Nat.le_of_not_lt
@@ -106,22 +109,21 @@ private theorem leOfBltFalse {a b : Nat} (h : Nat.blt b a = false) : a ≤ b := 
   cases h
 
 private theorem resultCorrect (a b c : BitVec 128) :
-    Spec.permutation a b c (result a b c) ∧
-      (a.toNat ≤ b.toNat → Spec.sorted (result a b c)) := by
+    Spec.tailPermutation a b c (result a b c) ∧
+      Spec.tailSorted (result a b c) ∧
+      ((a.toNat ≤ b.toNat ∧ a.toNat ≤ c.toNat) ↔
+        Spec.sorted (result a b c)) := by
   cases hCB : Nat.blt c.toNat b.toNat with
   | false =>
-    simp only [result, hCB]
-    exact ⟨.inl rfl, fun hab => ⟨hab, leOfBltFalse hCB⟩⟩
+    simp only [result, hCB, Spec.tailSorted, Spec.sorted]
+    have hbc := leOfBltFalse hCB
+    refine ⟨.inl rfl, hbc, ?_⟩
+    exact ⟨fun h => ⟨h.1, hbc⟩, fun h => ⟨h.1, Nat.le_trans h.1 h.2⟩⟩
   | true =>
+    simp only [result, hCB, Spec.tailSorted, Spec.sorted]
     have hcb := Nat.le_of_lt (Anneal.AiPcc.lt_of_blt_true hCB)
-    cases hCA : Nat.blt c.toNat a.toNat with
-    | false =>
-      simp only [result, hCB, hCA]
-      exact ⟨.inr (.inl rfl), fun _ => ⟨leOfBltFalse hCA, hcb⟩⟩
-    | true =>
-      simp only [result, hCB, hCA]
-      exact ⟨.inr (.inr (.inr (.inr (.inl rfl)))),
-        fun hab => ⟨Nat.le_of_lt (Anneal.AiPcc.lt_of_blt_true hCA), hab⟩⟩
+    refine ⟨.inr rfl, hcb, ?_⟩
+    exact ⟨fun h => ⟨h.2, hcb⟩, fun h => ⟨Nat.le_trans h.1 h.2, h.1⟩⟩
 
 private theorem useU32 {tys : List MirTy} {slots : List LocalSlot}
     {mem : MemoryState} {src : Place} {v : Val} {tables : List VTableDesc}
@@ -157,35 +159,38 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
   have av := checkU32 ha
   have bv := checkU32 hb
   have cv := checkU32 hc
-  -- At each loop head the index is 2, 1, or 0. Only the element
-  -- comparisons branch on symbolic input data.
-  cases hCB : Nat.blt c.toNat b.toNat <;> cases hCA : Nat.blt c.toNat a.toNat
+  have abc := checkTriple av bv cv
+  have acb := checkTriple av cv bv
+  cases hCB : Nat.blt c.toNat b.toNat
   all_goals
-    simp only [result, hCB, hCA]
-    have opCB := Anneal.AiPcc.evalBinOp_uint_lt (w := .i32) (b1 := c) (b2 := b) hc hb
-    have opCA := Anneal.AiPcc.evalBinOp_uint_lt (w := .i32) (b1 := c) (b2 := a) hc ha
+    simp only [result, hCB]
+    have opCB := Anneal.AiPcc.evalBinOp_uint_lt (w := .i32)
+      (b1 := c) (b2 := b) hc hb
     rw [hCB] at opCB
-    rw [hCA] at opCA
+    -- Resolve the comparison before reflexive step reduction can leave a
+    -- symbolic discriminator in the next block's switch.
     repeat (first
-      | apply runsV2_step (by rfl)
-      | apply runsV2_step (ArrayStep.assign (body := Captured.body_0)
-          rfl rfl rfl rfl rfl
-          (by first
-            | rfl
-            | exact compare rfl rfl opCB
-            | exact compare rfl rfl opCA
-            | exact useU32 (ArrayStep.readCell rfl rfl
-                (ArrayStep.indexProjection rfl) (.inr ⟨_, rfl⟩) rfl rfl rfl)
-            | exact useU32 (ArrayStep.readCell rfl rfl rfl (.inl rfl) rfl rfl rfl))
-          (by first
-            | rfl
-            | exact writePlaceDestV2_immediate_ok (checkTriple
-                (by assumption) (by assumption) (by assumption)) rfl rfl
-            | exact writePlaceDestV2_immediate_ok (by first | exact av | exact bv |
-                exact cv) rfl rfl
-            | exact ArrayStep.writeCell (by first | exact av | exact bv | exact cv)
-                rfl rfl rfl rfl rfl rfl)
-          rfl))
+      | refine runsV2_step (by
+          exact evalStepV2_assign_local (body := Captured.body_0)
+            rfl rfl rfl rfl (compare rfl rfl opCB) rfl) ?_
+      | refine runsV2_step (by rfl) ?_
+      | refine runsV2_step (by
+          exact ArrayStep.assign (body := Captured.body_0)
+            rfl rfl rfl rfl rfl
+            (by first
+              | rfl
+              | exact useU32 (ArrayStep.readCell rfl rfl
+                  (ArrayStep.indexProjection rfl) (.inr ⟨_, rfl⟩) rfl rfl rfl)
+              | exact useU32 (ArrayStep.readCell rfl rfl rfl (.inl rfl) rfl rfl rfl))
+            (by first
+              | exact ArrayStep.writeCell cv rfl rfl rfl rfl rfl rfl
+              | exact ArrayStep.writeCell bv rfl rfl rfl rfl rfl rfl
+              | exact writePlaceDestV2_immediate_ok abc rfl rfl
+              | exact writePlaceDestV2_immediate_ok acb rfl rfl
+              | exact writePlaceDestV2_immediate_ok bv rfl rfl
+              | exact writePlaceDestV2_immediate_ok cv rfl rfl
+              | rfl)
+            rfl) ?_)
     exact runsV2_done (evalStepV2_return_entry_ok
       validMem rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) rfl
 
@@ -200,9 +205,9 @@ private theorem checked (q : Query) (valid : ValidEntryArgsV2 Captured.body_0 q)
   let ⟨_, hExec⟩ := execProgV2_of_runsV2 initial
     (execution q.callerMem valid.1 a b c ha hb hc)
   let ⟨safe, returns, terminates, post⟩ := spec_and_behaviorV2_of_exec_eq hExec
-  let ⟨perm, ordered⟩ := resultCorrect a b c
-  exact ⟨safe, a, b, c, result a b c, hArgs, perm, ordered, returns, terminates,
-    post _ rfl⟩
+  let ⟨perm, orderedTail, ordered⟩ := resultCorrect a b c
+  exact ⟨safe, a, b, c, result a b c, hArgs, perm, orderedTail, ordered,
+    returns, terminates, post _ rfl⟩
 
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩

@@ -6,22 +6,17 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-/// Inserts the final element into an ascending two-element prefix.
+/// Performs the first insertion step by ordering the final two elements.
 ///
-/// The result is a permutation for every input and is ascending whenever
-/// the first two input elements are ascending.
+/// The first element stays in place. The entire result is ascending
+/// exactly when the first element was no larger than either tail element.
 pub fn insert_tail(mut xs: [u32; 3]) -> [u32; 3] {
-    let mut i = 2;
-    while i > 0 {
-        let j = i - 1;
-        if xs[i] < xs[j] {
-            let tmp = xs[j];
-            xs[j] = xs[i];
-            xs[i] = tmp;
-            i = j;
-        } else {
-            break;
-        }
+    let left = 1;
+    let right = 2;
+    if xs[right] < xs[left] {
+        let tmp = xs[left];
+        xs[left] = xs[right];
+        xs[right] = tmp;
     }
     xs
 }
