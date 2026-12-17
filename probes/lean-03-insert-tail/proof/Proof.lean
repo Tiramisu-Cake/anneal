@@ -192,21 +192,18 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
               | exact writePlaceDestV2_immediate_ok bv rfl rfl
               | exact writePlaceDestV2_immediate_ok cv rfl rfl
               | rfl)) ?_)
-    refine runsV2_step ?_ ?_
-    · refine evalStepV2_switchInt_bool (body := Captured.body_0)
+    refine runsV2_step (by
+      apply evalStepV2_switchInt_bool (body := Captured.body_0)
         (discr := .move ⟨5, []⟩)
         (targets := ⟨[(BitVec.ofNat 128 0, 8)], 3⟩)
-        rfl ?_ ?_ ?_ ?_ ?_ ?_
       · rfl
       · rfl
       · rfl
       · rfl
-      · refine branchOperand hAnswer ?_
-        refine evalPrimitiveOperandV2_move_local_immediate_none (ty := .bool)
-          rfl ?_ ?_
-        · rfl
-        · rfl
       · rfl
+      · apply branchOperand hAnswer
+        apply evalPrimitiveOperandV2_move_local_immediate_none (ty := .bool) <;> rfl
+      · rfl) ?_
     repeat (first
       | refine runsV2_step (by rfl) ?_
       | refine runsV2_step (by
@@ -226,10 +223,8 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
               | exact writePlaceDestV2_immediate_ok cv rfl rfl
               | rfl)
             rfl) ?_)
-    refine runsV2_done ?_ rfl
-    refine evalStepV2_return_entry_ok (body := Captured.body_0) validMem
-      rfl ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
-    all_goals rfl
+    refine runsV2_done (by
+      apply evalStepV2_return_entry_ok (body := Captured.body_0) validMem <;> rfl) rfl
 
 private theorem checked (q : Query) (valid : ValidEntryArgsV2 Captured.body_0 q) :
     WellFormedV2 entry q ∧ Spec.specifiesQuery Captured.program q := by
