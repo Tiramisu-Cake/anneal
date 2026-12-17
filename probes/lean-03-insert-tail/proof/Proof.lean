@@ -142,8 +142,7 @@ private theorem comparisonDiscriminator {b c : BitVec 128} {answer : Bool}
     (decodeScalar ⟨.i32, false, c⟩ < decodeScalar ⟨.i32, false, b⟩))) :
       Except FaultKind Val) = .ok (.bool answer) at hCmp
   have hVal := Except.ok.inj hCmp
-  injection hVal with hBool
-  exact hBool
+  injection hVal
 
 private theorem branchOperand {tys : List MirTy} {slots slots' : List LocalSlot}
     {mem mem' : MemoryState} {discr : Operand} {computed answer : Bool}
@@ -178,20 +177,38 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
       (b1 := c) (b2 := b) hc hb
     rw [hCB] at opCB
     have hAnswer := comparisonDiscriminator (b := b) (c := c) opCB
-    -- The ordinary comparison step leaves a symbolic Bool in the frame.
-    -- Use its proved value when reading the discriminator at the switch.
+    -- Run the preamble up to the switch with a symbolic comparison result.
     repeat (first
       | refine runsV2_step (by rfl) ?_
       | refine runsV2_step (by
-          refine evalStepV2_switchInt_bool (body := Captured.body_0)
-            rfl ?_ ?_ ?_ ?_ ?_ ?_
-          · rfl
-          · rfl
-          · rfl
-          · rfl
-          · refine branchOperand hAnswer ?_
-            rfl
-          · rfl) ?_
+          exact evalStepV2_assign_local (body := Captured.body_0)
+            rfl rfl rfl rfl
+            (by first
+              | rfl
+              | exact useU32 (ArrayStep.readCell rfl rfl
+                  (ArrayStep.indexProjection rfl) (.inr ⟨_, rfl⟩) rfl rfl rfl)
+              | exact useU32 (ArrayStep.readCell rfl rfl rfl (.inl rfl) rfl rfl rfl))
+            (by first
+              | exact writePlaceDestV2_immediate_ok bv rfl rfl
+              | exact writePlaceDestV2_immediate_ok cv rfl rfl
+              | rfl)) ?_)
+    refine runsV2_step ?_ ?_
+    · refine evalStepV2_switchInt_bool (body := Captured.body_0)
+        (discr := .move ⟨5, []⟩)
+        (targets := ⟨[(BitVec.ofNat 128 0, 8)], 3⟩)
+        rfl ?_ ?_ ?_ ?_ ?_ ?_
+      · rfl
+      · rfl
+      · rfl
+      · rfl
+      · refine branchOperand hAnswer ?_
+        refine evalPrimitiveOperandV2_move_local_immediate_none (ty := .bool)
+          rfl ?_ ?_
+        · rfl
+        · rfl
+      · rfl
+    repeat (first
+      | refine runsV2_step (by rfl) ?_
       | refine runsV2_step (by
           exact ArrayStep.assign (body := Captured.body_0)
             rfl rfl rfl rfl rfl
@@ -209,8 +226,10 @@ private theorem execution (cm : CallerMemory) (validMem : validCallerMemory cm =
               | exact writePlaceDestV2_immediate_ok cv rfl rfl
               | rfl)
             rfl) ?_)
-    exact runsV2_done (evalStepV2_return_entry_ok
-      validMem rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) rfl
+    refine runsV2_done ?_ rfl
+    refine evalStepV2_return_entry_ok (body := Captured.body_0) validMem
+      rfl ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    all_goals rfl
 
 private theorem checked (q : Query) (valid : ValidEntryArgsV2 Captured.body_0 q) :
     WellFormedV2 entry q ∧ Spec.specifiesQuery Captured.program q := by
