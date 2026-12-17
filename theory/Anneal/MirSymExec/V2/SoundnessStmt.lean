@@ -1271,24 +1271,16 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
                     placeStaticTyV2 body.locals ⟨lid, proj⟩ = some elem := by
                   dsimp only [proj, placeStaticTyV2, placeProjectedTyV2]
                   rw [hTy] <;> rfl
-                have hValid : validatePlaceProjV2 (.array elem len) proj =
-                    .ok elem := by
-                  change (match constantIndexOffset len off minLen fromEnd with
-                    | .ok _ => validatePlaceProjV2 elem []
-                    | .error k => Except.error k) = _
-                  rw [hOff] <;> dsimp only [validatePlaceProjV2] <;> rfl
+                have hValid : validatePlaceProjV2 (.array elem len)
+                    [.constantIndex off minLen fromEnd] = .ok elem := by
+                  simp only [validatePlaceProjV2, hOff]
                 have hDest :
                     resolvePlaceDestV2 body.locals ls memState ⟨lid, proj⟩
                       elem = .ok dest := by
                   dsimp only [proj, dest, resolvePlaceDestV2,
                     resolveIndexProjsV2, consResolvedProjV2]
                   rw [hTy, hSlot0]
-                  change (match validatePlaceProjV2 (.array elem len) proj with
-                    | .ok ty =>
-                      if !MirTy.beq ty elem then
-                        Except.error FaultKind.unsupported
-                      else Except.ok dest
-                    | .error k => Except.error k) = Except.ok dest
+                  dsimp only
                   rw [hValid]; dsimp only
                   rw [mirTy_beq_refl elem] <;> rfl
                 have hVsLen := (evalSymValsV2From_length hEvs).trans
@@ -1304,14 +1296,15 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
                   | copy _ | move _ =>
                     dsimp only [checkAssignCopyHazardV2]
                     rw [hCopy] <;> rfl
+                dsimp only [proj, dest] at hStatic hDest hWrite hHaz
                 refine ⟨memState, ls2, hMem, hWf2, hConc2, rfl, rfl, rfl, ?_⟩
                 rw [evalStepV2_stmt hBody hBB hStmt]
-                dsimp only [evalStatementV2]
+                dsimp only [evalStatementV2, frameV2]
                 rw [hStatic]; dsimp only
                 rw [hDest]; dsimp only
                 rw [hEvalRv]; dsimp only
                 rw [hWrite]; dsimp only
-                rw [hHaz]
+                rw [hHaz] <;> rfl
 
 theorem symStepStmtWithTreesV2_sound {p : Program} {body : Body}
     {bb : BasicBlock} {args : List Val} {cm : CallerMemory} {base : MemoryState}
