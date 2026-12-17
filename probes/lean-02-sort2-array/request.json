@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": ".",
+    "crate_root": "lib.rs",
+    "crate_name": "lean_02_sort2_array",
+    "edition": "2021",
+    "source_files": ["lib.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["sort2_array"] },
+  "proof": {
+    "source_root": "proof",
+    "specification": "Spec.specs",
+    "theorem": "Proof.verify",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
