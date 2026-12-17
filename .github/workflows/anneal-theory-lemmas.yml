@@ -24,7 +24,6 @@ jobs:
         shell: bash -euo pipefail {0}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
-      CARGO_TARGET_DIR: ${{ runner.temp }}/anneal-target
       ANNEAL_COMPILE_WORKERS: 4
       LEAN_MEMORY_LIMIT_MIB: 2048
     steps:
@@ -34,6 +33,7 @@ jobs:
 
       - name: Install pinned Rust and Lean
         run: |
+          printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/anneal-target" >> "$GITHUB_ENV"
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           asset=lean-4.35.0-linux.tar.zst
           digest=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
