@@ -1285,12 +1285,7 @@ private theorem symStepStmt_arrayIndex_sound {p : Program} {body : Body}
                   rw [hEvalRv]; dsimp only
                   rw [hWrite]; dsimp only
                   rw [hHaz] <;> rfl
-    | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
-    | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _ | rangeTo _
-    | rangeFrom _ | range _ | option _ | struct_ _ _ | union_ _ _
-    | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
-    | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _
-    | fnPtr _ | unsafeCell _ | atomic _ | unsupported =>
+    | _ =>
       dsimp only [Option.bind, asArrayTy?] at hStep
       cases hStep
 
