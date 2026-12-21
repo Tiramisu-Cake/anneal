@@ -81,22 +81,38 @@ use crate::{
 };
 
 /// `extract::ty` for a closed type in family lowering, refusing atomics (see
-/// [`refuse_atomic`]) once `extract::ty` has admitted the type.
+/// [`refuse_atomic`]) once `extract::ty` has admitted the type, and refusing
+/// any `ir::Ty::NonNull` other than the whole type. Concrete capture admits
+/// `NonNull` as a struct field or `Option` payload too, but family lowering
+/// keeps `NonNull` top-level-only, so its open types (see
+/// [`LoweringCtx::lower_ty`]) and closed types admit the same positions.
 pub(super) fn extract_closed_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
 ) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    let top_level = usize::from(matches!(lowered, ir::Ty::NonNull { .. }));
+    if lowered.non_null_count() != top_level {
+        return Err(format!(
+            "nested `core::ptr::NonNull` in `{t:?}` is unsupported in family capture"
+        ));
+    }
     Ok(lowered)
 }
 
 /// `extract::ty_nested` for a closed type in family lowering, refusing
 /// atomics (see [`refuse_atomic`]) once `extract::ty_nested` has admitted
-/// the type.
+/// the type, and refusing any `ir::Ty::NonNull` within it (see
+/// [`extract_closed_ty`]).
 fn extract_closed_nested_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_nested_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    if lowered.non_null_count() != 0 {
+        return Err(format!(
+            "nested `core::ptr::NonNull` in `{t:?}` is unsupported in family capture"
+        ));
+    }
     Ok(lowered)
 }
 
@@ -329,8 +345,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !adt.repr().transparent() {
                         return Err(format!("NonNull is not #[repr(transparent)]: {t:?}"));
                     }
-                    return Ok(FamilyTy::RawPtr {
-                        mutability: ir::Mutability::Mut,
+                    return Ok(FamilyTy::NonNull {
                         pointee: Box::new(self.lower_nested_ty(pointee)?),
                     });
                 }
@@ -1314,12 +1329,14 @@ impl<'tcx> LoweringCtx<'tcx> {
                         callee_sig.c_variadic()
                     ));
                 }
-                if callee_sig.safety().is_unsafe() {
-                    return Err(format!(
-                        "intra-crate calls to `unsafe fn` `{path}` are unsupported in family \
-                         capture (bodyCallAdmittedV2 requires !isUnsafe)"
-                    ));
-                }
+                // Intra-crate `extern "Rust"` `unsafe fn` callees with
+                // available MIR are admitted in Profile v2
+                // (`bodyCallAdmittedV2` allows `isUnsafe = true` while
+                // `ProgramVerifiedV2` / `BodyVerifiedWithCallSafetyV2`
+                // enforces `CallSiteSafetyV2` at every reachable call site).
+                // Foreign, external, intrinsic, non-`extern "Rust"`, variadic,
+                // unavailable-MIR, and custom-linkage callees stay fail-closed
+                // above and via `codegen_attrs` below.
                 codegen_attrs(self.tcx, callee_local)?;
                 if ctfe::def_requires_caller_location(self.tcx, callee_did) {
                     return Err(format!(
@@ -2632,12 +2649,14 @@ fn check_address_of_base_ty(ty: &FamilyTy) -> Result<bool, String> {
             Ok(false)
         }
         FamilyTy::Param(_) => Ok(true),
-        FamilyTy::Ref { .. } | FamilyTy::RawPtr { .. } | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
-            Err(format!(
-                "Rvalue::AddressOf on pointer, reference, or heap-handle type `{ty:?}` is \
-                 unsupported in family capture"
-            ))
-        }
+        FamilyTy::Ref { .. }
+        | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_) => Err(format!(
+            "Rvalue::AddressOf on pointer, reference, or heap-handle type `{ty:?}` is \
+             unsupported in family capture"
+        )),
         FamilyTy::Tuple(_) => Err(format!(
             "Rvalue::AddressOf on tuple type `{ty:?}` without a Profile v2 layout is unsupported \
              in family capture"
@@ -2759,6 +2778,10 @@ fn reconstruct_rustc_ty<'tcx>(
             let pt = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, pointee)?;
             let mutbl = mutability_to_ast(*mutability)?;
             Ok(ty::Ty::new_ptr(tcx, pt, mutbl))
+        }
+        FamilyTy::NonNull { pointee } => {
+            let pt = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, pointee)?;
+            reconstruct_non_null_ty(tcx, pt)
         }
         FamilyTy::Slice(elem) => {
             let el = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, elem)?;
@@ -2890,6 +2913,7 @@ pub(super) fn ensure_reconstructible_family_ty<'tcx>(
         FamilyTy::Param(_) => Ok(()),
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Box(pointee) => ensure_reconstructible_family_ty(tcx, pointee),
         FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
             ensure_reconstructible_family_ty(tcx, elem)
@@ -2931,6 +2955,28 @@ fn int_ty_to_rustc<'tcx>(tcx: TyCtxt<'tcx>, ity: IntTy) -> Result<ty::Ty<'tcx>, 
             return Err(format!("unsupported integer width `{width:?}` in family reconstruction"));
         }
     })
+}
+
+/// The sysroot `core::ptr::NonNull<pointee>` type, reconstructing an
+/// `ir::Ty::NonNull` or `FamilyTy::NonNull`. `NonNull` is declared with
+/// `#[rustc_diagnostic_item = "NonNull"]`
+/// (`library/core/src/ptr/non_null.rs:73`, `rust-lang/rust`
+/// `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), and the item found is pinned
+/// to sysroot `core` as in `mir_shared::is_nonnull_ptr_ty`.
+fn reconstruct_non_null_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    pointee: ty::Ty<'tcx>,
+) -> Result<ty::Ty<'tcx>, String> {
+    let did = tcx
+        .get_diagnostic_item(rustc_span::Symbol::intern("NonNull"))
+        .filter(|&d| {
+            matches!(
+                core_def_path(tcx, d).as_deref(),
+                Some("core::ptr::non_null::NonNull" | "core::ptr::NonNull")
+            )
+        })
+        .ok_or_else(|| "missing `core::ptr::NonNull` item during reconstruction".to_owned())?;
+    Ok(ty::Ty::new_adt(tcx, tcx.adt_def(did), tcx.mk_args(&[pointee.into()])))
 }
 
 fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'tcx>, String> {
@@ -3037,6 +3083,9 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
         ir::Ty::RawPtr { mutability, pointee } => {
             let mutbl = mutability_to_ast(*mutability)?;
             ty::Ty::new_ptr(tcx, reconstruct_ir_ty(tcx, pointee)?, mutbl)
+        }
+        ir::Ty::NonNull { pointee } => {
+            reconstruct_non_null_ty(tcx, reconstruct_ir_ty(tcx, pointee)?)?
         }
         ir::Ty::Box { pointee } => {
             let inner = reconstruct_ir_ty(tcx, pointee)?;
@@ -3295,6 +3344,7 @@ fn check_owned_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String
         FamilyTy::Param(_) => Ok(()),
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_) => Err(format!("{context} type `{ty:?}` is not owned data")),
         FamilyTy::Box(inner) => match inner.as_ref() {
@@ -3363,23 +3413,26 @@ pub(super) fn check_open_size_of_family_ty(ty: &FamilyTy) -> Result<(), String> 
             }
             other => check_owned_data_family_ty(other, "open core::mem::size_of array element"),
         },
-        FamilyTy::RawPtr { pointee, .. } => match pointee.as_ref() {
-            FamilyTy::Slice(elem) => match elem.as_ref() {
-                FamilyTy::Param(_) => Ok(()),
-                FamilyTy::Concrete(inner) if inner.is_sized_no_ref() => Ok(()),
-                other => Err(format!(
-                    "unsupported open core::mem::size_of raw-slice pointee `{other:?}`"
+        // `NonNull<T>` has the layout of `*mut T`.
+        FamilyTy::RawPtr { pointee, .. } | FamilyTy::NonNull { pointee } => {
+            match pointee.as_ref() {
+                FamilyTy::Slice(elem) => match elem.as_ref() {
+                    FamilyTy::Param(_) => Ok(()),
+                    FamilyTy::Concrete(inner) if inner.is_sized_no_ref() => Ok(()),
+                    other => Err(format!(
+                        "unsupported open core::mem::size_of raw-slice pointee `{other:?}`"
+                    )),
+                },
+                FamilyTy::Box(_)
+                | FamilyTy::Vec(_)
+                | FamilyTy::Tuple(_)
+                | FamilyTy::Ref { .. }
+                | FamilyTy::RawPtr { .. } => Err(format!(
+                    "unsupported open core::mem::size_of raw-pointer pointee `{pointee:?}`"
                 )),
-            },
-            FamilyTy::Box(_)
-            | FamilyTy::Vec(_)
-            | FamilyTy::Tuple(_)
-            | FamilyTy::Ref { .. }
-            | FamilyTy::RawPtr { .. } => Err(format!(
-                "unsupported open core::mem::size_of raw-pointer pointee `{pointee:?}`"
-            )),
-            _ => Ok(()),
-        },
+                _ => Ok(()),
+            }
+        }
         FamilyTy::Ref { mutability, pointee } => match pointee.as_ref() {
             FamilyTy::Tuple(_) | FamilyTy::RawPtr { .. } => {
                 Err(format!("unsupported open core::mem::size_of reference pointee `{pointee:?}`"))
@@ -3498,6 +3551,7 @@ fn check_open_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String>
         }
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
@@ -3524,6 +3578,7 @@ fn check_open_pointee_family_ty(ty: &FamilyTy, path: &str) -> Result<(), String>
         }
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
@@ -3556,7 +3611,12 @@ fn check_open_mem_zeroed_family_ty(ty: &FamilyTy) -> Result<(), String> {
             Ok(())
         }
         FamilyTy::Param(_) => Ok(()),
-        FamilyTy::Tuple(_) | FamilyTy::Slice(_) | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
+        // The all-zero `NonNull<T>` is null, which is not a valid value.
+        FamilyTy::Tuple(_)
+        | FamilyTy::Slice(_)
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_)
+        | FamilyTy::NonNull { .. } => {
             Err(format!("unsupported open core::mem::zeroed type `{ty:?}`"))
         }
         FamilyTy::Array { elem, .. } => check_open_data_family_ty(elem, "open core::mem::zeroed"),
@@ -3618,7 +3678,10 @@ fn collect_synthetic_structs_in_ty<'a>(
                 collect_synthetic_structs_in_ty(field, out)?;
             }
         }
-        ir::Ty::Ref { pointee, .. } | ir::Ty::RawPtr { pointee, .. } | ir::Ty::Box { pointee } => {
+        ir::Ty::Ref { pointee, .. }
+        | ir::Ty::RawPtr { pointee, .. }
+        | ir::Ty::Box { pointee }
+        | ir::Ty::NonNull { pointee } => {
             collect_synthetic_structs_in_ty(pointee, out)?;
         }
         ir::Ty::Slice { elem }
@@ -3677,6 +3740,7 @@ fn family_ty_mentions_param(fty: &FamilyTy, slot: usize) -> bool {
         FamilyTy::Param(s) => *s == slot,
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
         | FamilyTy::Vec(pointee) => family_ty_mentions_param(pointee, slot),
@@ -3922,6 +3986,7 @@ fn visit_concrete_tys_in_family_ty<'a>(
         FamilyTy::Param(_) => {}
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Box(pointee) => visit_concrete_tys_in_family_ty(pointee, f)?,
         FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
             visit_concrete_tys_in_family_ty(elem, f)?;
@@ -4299,6 +4364,7 @@ fn mentions_rec_binder_id(ty: &FamilyTy, id: u32) -> bool {
         FamilyTy::Param(_) => false,
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
         | FamilyTy::Vec(pointee) => mentions_rec_binder_id(pointee, id),
@@ -4789,6 +4855,13 @@ pub fn tup_nn<T>(x: NonNull<u8>, y: *const T) -> *const T {
     let _p = (x, y);
     y
 }
+pub struct Holder {
+    pub p: NonNull<u8>,
+}
+pub fn closed_nn<T>(h: Holder, o: Option<NonNull<u8>>, y: *const T) -> *const T {
+    let _ = (h, o);
+    y
+}
 "#;
         run_unit_tcx("nested_non_null_family_test", src, |tcx| {
             let helper = tcx
@@ -4808,6 +4881,29 @@ pub fn tup_nn<T>(x: NonNull<u8>, y: *const T) -> *const T {
                 .lower_ty(tuple_ty)
                 .expect_err("nested NonNull in generic tuple must fail closed");
             assert!(err.contains("NonNull"), "unexpected error: {err}");
+
+            // Concrete capture admits a closed `NonNull` struct field and
+            // `Option<NonNull<T>>`, but family lowering keeps `NonNull`
+            // top-level-only, for closed types too.
+            let closed_fn = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == "closed_nn")
+                .expect("find closed_nn");
+            let mut closed_ctx = LoweringCtx::new(tcx, closed_fn).expect("init LoweringCtx");
+            let closed_body = tcx.mir_drops_elaborated_and_const_checked(closed_fn).borrow();
+            for local in [1, 2] {
+                let t = closed_body.local_decls[mir::Local::from_u32(local)].ty;
+                let concrete = crate::extract::ty(tcx, t);
+                assert!(
+                    concrete.as_ref().is_ok_and(|c| c.non_null_count() == 1),
+                    "concrete capture must admit `{t:?}`: {concrete:?}"
+                );
+                let err = closed_ctx
+                    .lower_ty(t)
+                    .expect_err("closed nested NonNull must fail closed in family capture");
+                assert!(err.contains("nested `core::ptr::NonNull`"), "unexpected error: {err}");
+            }
         });
     }
 
@@ -5040,12 +5136,10 @@ pub fn nested_nn_nn<T>(x: NonNull<NonNull<T>>) -> NonNull<NonNull<T>> {
             let mut ctx = LoweringCtx::new(tcx, helper).expect("init LoweringCtx");
             let mir_body = tcx.mir_drops_elaborated_and_const_checked(helper).borrow();
             let top_nn = mir_body.local_decls[mir::Local::from_u32(1)].ty;
-            assert!(
-                matches!(
-                    ctx.lower_ty(top_nn).expect("top-level open NonNull<T> must lower"),
-                    FamilyTy::RawPtr { mutability: ir::Mutability::Mut, .. }
-                ),
-                "top-level open NonNull<T> must lower to *mut T"
+            assert_eq!(
+                ctx.lower_ty(top_nn).expect("top-level open NonNull<T> must lower"),
+                FamilyTy::NonNull { pointee: Box::new(FamilyTy::Param(0)) },
+                "top-level open NonNull<T> must lower to FamilyTy::NonNull"
             );
             let ref_nn_ty = mir_body.local_decls[mir::Local::from_u32(2)].ty;
             let err = ctx
@@ -5403,5 +5497,185 @@ pub fn require_non_zst<T>() -> usize {
             });
         });
         assert!(checked_unit_err, "unit_inst check must execute before fatal error abort");
+    }
+
+    #[test]
+    fn intra_crate_unsafe_fn_callee_admitted_and_foreign_unsafe_refused() {
+        let _guard = TEST_COMPILER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static USING_INTERNAL_FEATURES: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let src = r#"
+#![allow(dead_code)]
+
+unsafe extern "C" {
+    fn foreign_unsafe_helper() -> usize;
+}
+
+unsafe extern "C" fn local_unsafe_c_helper() -> usize {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn local_unsafe_no_mangle_helper() -> usize {
+    2
+}
+
+unsafe fn local_unsafe_len_check(len: usize) -> usize {
+    len
+}
+
+unsafe fn generic_unsafe_helper<T>(_p: *mut T) -> usize {
+    core::mem::size_of::<T>()
+}
+
+pub struct WeakSliceMut<T> {
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T> WeakSliceMut<T> {
+    pub unsafe fn from_raw_parts_mut(data: *mut T, len: usize) -> (*mut T, usize) {
+        let checked = unsafe { local_unsafe_len_check(len) };
+        (data, checked)
+    }
+}
+
+pub fn safe_wrapper_calling_local_unsafe<T>(_x: &T, len: usize) -> usize {
+    unsafe { local_unsafe_len_check(len) }
+}
+
+pub unsafe fn call_foreign_unsafe<T>(_p: *mut T) -> usize {
+    unsafe { foreign_unsafe_helper() }
+}
+
+pub unsafe fn call_local_unsafe_c<T>(_p: *mut T) -> usize {
+    unsafe { local_unsafe_c_helper() }
+}
+
+pub unsafe fn call_local_unsafe_no_mangle<T>(_p: *mut T) -> usize {
+    unsafe { local_unsafe_no_mangle_helper() }
+}
+
+pub unsafe fn call_generic_unsafe<T>(p: *mut T) -> usize {
+    unsafe { generic_unsafe_helper::<T>(p) }
+}
+"#;
+        let sysroot = test_explicit_sysroot();
+        let mut opts = rustc_session::config::Options::default();
+        opts.sysroot.explicit = Some(sysroot.clone());
+        opts.sysroot.default = sysroot;
+        opts.crate_types = vec![rustc_session::config::CrateType::Rlib];
+        opts.cg.opt_level = "0".to_owned();
+        opts.debug_assertions = false;
+        opts.cg.debug_assertions = Some(false);
+        opts.cg.overflow_checks = Some(false);
+        opts.cg.panic = Some(PanicStrategy::Abort);
+        opts.unstable_opts.mir_preserve_ub = true;
+        opts.unstable_opts.mir_opt_level = Some(0);
+        opts.unstable_opts.allow_features = Some(Vec::new());
+        crate::ctfe::clear_staged_session_declared_env();
+        let config = rustc_interface::Config {
+            opts,
+            crate_cfg: Vec::new(),
+            crate_check_cfg: Vec::new(),
+            input: rustc_session::config::Input::Str {
+                name: rustc_span::FileName::Custom("unsafe_callee_family_test".into()),
+                input: src.to_owned(),
+            },
+            output_dir: None,
+            output_file: None,
+            ice_file: None,
+            file_loader: None,
+            lint_caps: Default::default(),
+            psess_created: None,
+            track_state: None,
+            register_lints: None,
+            override_queries: Some(crate::family::override_session_queries),
+            extra_symbols: Vec::new(),
+            make_codegen_backend: None,
+            using_internal_features: &USING_INTERNAL_FEATURES,
+        };
+        rustc_interface::run_compiler(config, |compiler| {
+            let krate = rustc_interface::passes::parse(&compiler.sess);
+            rustc_interface::passes::create_and_enter_global_ctxt(compiler, krate, |tcx| {
+                let find_def = |suffix: &str| {
+                    tcx.hir_crate_items(())
+                        .definitions()
+                        .find(|d| tcx.def_path_str(d.to_def_id()).ends_with(suffix))
+                        .unwrap_or_else(|| panic!("find {suffix}"))
+                };
+
+                // 1. Generic `unsafe fn` family calling an intra-crate
+                //    `unsafe fn` helper lowers cleanly, preserves `is_unsafe`,
+                //    and matches concrete capture via parity.
+                let from_raw = find_def("WeakSliceMut::<T>::from_raw_parts_mut");
+                let from_raw_fam =
+                    lower_family(tcx, from_raw).expect("lower WeakSliceMut::from_raw_parts_mut");
+                assert!(from_raw_fam.is_unsafe, "family must preserve is_unsafe = true");
+                assert_eq!(from_raw_fam.schema.callees.len(), 1);
+                assert_eq!(
+                    from_raw_fam.schema.callees[0].expected_identity,
+                    "rust-path-v1::local_unsafe_len_check"
+                );
+                let mono_env = TypingEnv::fully_monomorphized();
+                let u32_inst = ty::Instance::try_resolve(
+                    tcx,
+                    mono_env,
+                    from_raw.to_def_id(),
+                    tcx.mk_args(&[tcx.types.u32.into()]),
+                )
+                .unwrap()
+                .unwrap();
+                let lookup = |id: &str| (id == "rust-path-v1::local_unsafe_len_check").then_some(3);
+                let ga = extract_closed_gen_args(tcx, &from_raw_fam, u32_inst, &lookup)
+                    .expect("extract GenArgs for WeakSliceMut::<u32>::from_raw_parts_mut");
+                assert_eq!(ga.callees, vec![3]);
+                let concrete = crate::family::parity::extract_concrete_body(tcx, u32_inst, &lookup)
+                    .expect("extract concrete WeakSliceMut::<u32>::from_raw_parts_mut");
+                assert!(concrete.is_unsafe());
+                crate::family::parity::check_parity(&from_raw_fam, &ga, &concrete)
+                    .expect("generic unsafe fn family must match concrete capture");
+
+                // 2. Safe generic wrapper calling an intra-crate `unsafe fn`
+                //    preserves `is_unsafe = false` and passes parity.
+                let safe_wrap = find_def("safe_wrapper_calling_local_unsafe");
+                let safe_fam =
+                    lower_family(tcx, safe_wrap).expect("lower safe_wrapper_calling_local_unsafe");
+                assert!(!safe_fam.is_unsafe, "safe wrapper must keep is_unsafe = false");
+                assert_eq!(safe_fam.schema.callees.len(), 1);
+                let safe_inst = ty::Instance::try_resolve(
+                    tcx,
+                    mono_env,
+                    safe_wrap.to_def_id(),
+                    tcx.mk_args(&[tcx.types.u32.into()]),
+                )
+                .unwrap()
+                .unwrap();
+                let safe_ga = extract_closed_gen_args(tcx, &safe_fam, safe_inst, &lookup)
+                    .expect("extract GenArgs for safe_wrapper_calling_local_unsafe::<u32>");
+                let safe_con =
+                    crate::family::parity::extract_concrete_body(tcx, safe_inst, &lookup)
+                        .expect("extract concrete safe_wrapper_calling_local_unsafe::<u32>");
+                crate::family::parity::check_parity(&safe_fam, &safe_ga, &safe_con)
+                    .expect("safe wrapper family must match concrete capture");
+
+                // 3. Unverified/foreign/non-Rust-ABI/no_mangle/generic unsafe
+                //    callees must remain rejected fail-closed.
+                let err = lower_family(tcx, find_def("call_foreign_unsafe"))
+                    .expect_err("foreign unsafe extern \"C\" callee must fail closed");
+                assert!(err.contains("foreign"), "unexpected foreign error: {err}");
+
+                let err = lower_family(tcx, find_def("call_local_unsafe_c"))
+                    .expect_err("local unsafe extern \"C\" callee must fail closed");
+                assert!(err.contains("extern \"Rust\""), "unexpected extern C error: {err}");
+
+                let err = lower_family(tcx, find_def("call_local_unsafe_no_mangle"))
+                    .expect_err("local #[no_mangle] unsafe callee must fail closed");
+                assert!(err.contains("NO_MANGLE"), "unexpected no_mangle error: {err}");
+
+                let err = lower_family(tcx, find_def("call_generic_unsafe"))
+                    .expect_err("generic intra-crate unsafe callee must fail closed");
+                assert!(err.contains("generic or bounded"), "unexpected generic error: {err}");
+            });
+        });
     }
 }

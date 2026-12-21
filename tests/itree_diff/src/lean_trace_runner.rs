@@ -2372,6 +2372,14 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               match coreOp with
               | .usizeUncheckedSub =>
                 "unchecked arithmetic overflow: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdShl _ | .simdShr _ =>
+                "unchecked shift overflow: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdDiv _ | .simdRem _ =>
+                "division or remainder by zero: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdAdd _ | .simdSub _ | .simdMul _ | .simdAnd _ | .simdOr _
+              | .simdXor _ | .simdEq _ | .simdNe _ | .simdLt _ | .simdLe _
+              | .simdGt _ | .simdGe _ =>
+                "uninitialized or invalid value undefined: Trusted.MirSemantics.FaultKind.undefined"
               | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
               | .sliceGetUncheckedRange | .sliceGetUncheckedIndex
               | .sliceIndexRange _ _ | .sliceIndexRangeFrom _ _
@@ -2386,7 +2394,8 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .ptrReadUnaligned _ _ | .ptrWriteUnaligned _
               | .ptrCopyNonoverlapping _ _ | .ptrCopyFromNonoverlapping _
               | .ptrRead _ _ | .ptrWrite _ | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _
-              | .nonNullNewUnchecked _
+              | .nonNullNewUnchecked _ | .nonNullNew _ | .nonNullAsRef _ _
+              | .nonNullEq _ | .ptrAsRef _ _ _
               | .sliceLen | .arrayEq _ _ | .memSizeOfVal _ | .memAlignOfVal _ | .strAsBytes
               | .vecWithCapacity _ | .vecLen | .vecPush | .vecResize | .vecExtendFromSlice
               | .vecIndex | .vecIndexMut | .vecDeref | .vecDerefMut | .vecReserve
@@ -2394,7 +2403,10 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .partialEqNe _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _ | .unitPartialEq _
               | .scalarClone _ | .manuallyDropDeref _ _ | .unsafeCellGet _ | .unsafeCellRawGet _
               | .unsafeCellGetMut _ | .cellAsPtr _ | .cellGet _ | .cellSet _ | .cellReplace _
-              | .cellGetMut _ | .fmtWriteStr
+              | .cellGetMut _ | .fmtWriteStr | .fnAddrEq
+              | .maybeUninitWrite _ | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
+              | .maybeUninitAssumeInitRead _ | .maybeUninitAssumeInitRef _
+              | .maybeUninitAssumeInitMut _
               | .atomicLoad _ | .atomicStore _ | .atomicSwap _
               | .atomicCompareExchange _ | .atomicCompareExchangeWeak _
               | .atomicFetchAdd _ | .atomicFetchSub _ | .atomicFetchAnd _
@@ -2416,6 +2428,8 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .memZeroed _
               | .simdSplat _ | .simdFromArray _ | .simdToArray _
               | .manuallyDropNew _ | .manuallyDropIntoInner _
+              | .maybeUninitUninit _ | .maybeUninitNew _ | .maybeUninitZeroed _
+              | .maybeUninitAssumeInit _
               | .unsafeCellNew _ | .unsafeCellIntoInner _
               | .cellNew _ | .cellIntoInner _
               | .atomicNew _ | .atomicIntoInner _

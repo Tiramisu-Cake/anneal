@@ -508,10 +508,14 @@ mod fmt_write_str_probes;
 mod generic_call_probes;
 #[path = "differential_oracle/fndef_fnptr_probes.rs"]
 mod fndef_fnptr_probes;
+#[path = "differential_oracle/fnptr_demonic_eq_probes.rs"]
+mod fnptr_demonic_eq_probes;
 #[path = "differential_oracle/fnptr_indirect_call_probes.rs"]
 mod fnptr_indirect_call_probes;
 #[path = "differential_oracle/manually_drop_probes.rs"]
 mod manually_drop_probes;
+#[path = "differential_oracle/maybe_uninit_probes.rs"]
+mod maybe_uninit_probes;
 #[path = "differential_oracle/mem_swap_cmp_probes.rs"]
 mod mem_swap_cmp_probes;
 #[path = "differential_oracle/mut_str_and_range_inclusive_probes.rs"]
@@ -552,6 +556,8 @@ mod runtime_checks_and_noop_stmts_probes;
 mod rvalues_v2_widening_litmus;
 #[path = "differential_oracle/set_discriminant_probes.rs"]
 mod set_discriminant_probes;
+#[path = "differential_oracle/simd_lanewise_probes.rs"]
+mod simd_lanewise_probes;
 #[path = "differential_oracle/slice_raw_parts_tb_probes.rs"]
 mod slice_raw_parts_tb_probes;
 #[path = "differential_oracle/stage2_auth_probe.rs"]

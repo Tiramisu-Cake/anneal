@@ -189,6 +189,28 @@ Every other external `Call` remains `.unsupported`.
   and `library/portable-simd/crates/core_simd/src/vector.rs`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), `Simd::<T, N>::from_array`, and
   `Simd::<T, N>::to_array`.
+- `.simdAdd ty`, `.simdSub ty`, `.simdMul ty`, `.simdDiv ty`, `.simdRem ty`,
+  `.simdShl ty`, `.simdShr ty`, `.simdAnd ty`, `.simdOr ty`, `.simdXor ty`,
+  `.simdEq ty`, `.simdNe ty`, `.simdLt ty`, `.simdLe ty`, `.simdGt ty`, and
+  `.simdGe ty` are the lane-wise `core::intrinsics::simd` intrinsics
+  `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_rem`, `simd_shl`,
+  `simd_shr`, `simd_and`, `simd_or`, `simd_xor`, `simd_eq`, `simd_ne`,
+  `simd_lt`, `simd_le`, `simd_gt`, and `simd_ge` on two operands of the
+  admitted `MirTy.simd` vector `ty`
+  (`library/core/src/intrinsics/simd/mod.rs:64-134,182-201,279-343`, same
+  pin):
+
+  > "For integers, wrapping arithmetic is used."
+  > "For integers, `rhs` must not contain any zero elements.
+  > Additionally for signed integers, `<int>::MIN / -1` is undefined
+  > behavior."
+  > "Each element of `rhs` must be less than `<int>::BITS`."
+  > "`U` must be a vector of integers with the same number of elements and
+  > element size as `T`.
+  > Returns `0` for false and `!0` for true."
+
+  `ty` names the operand vector `T`; the comparisons return the integer mask
+  vector `U`. See `execSimdLanewiseV2`.
 - `.memSizeOf ty` is `core::mem::size_of::<T>()` for sized Profile v2 types
   (`library/core/src/mem/mod.rs:373-375`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`).
@@ -213,13 +235,22 @@ Every other external `Call` remains `.unsupported`.
   demonic choice via `ValidChoiceV2` (`Ok(())`, `Err(core::fmt::Error)`, or
   underlying `<dyn core::fmt::Write>::write_str` panic/abort) after validating
   `&mut Formatter` and `&str`.
+- `.fnAddrEq` is `core::ptr::fn_addr_eq::<T: FnPtr, U: FnPtr>(f: T, g: U)
+  -> bool` (`library/core/src/ptr/mod.rs`), modeled as a 2-way demonic choice
+  via `ValidChoiceV2` / `ValidChoiceTb` (`false` or `true`) after evaluating
+  both initialized function-pointer operands. Function-pointer addresses are
+  not determined by the abstract machine: Miri gives two reifications of one
+  `fn` distinct addresses on most seeds, and LLVM identical-code folding can
+  merge distinct functions.
 - `.ptrCast mutability` is `core::ptr::const_ptr::<impl *const T>::cast::<U>`
   (`.shared`, `library/core/src/ptr/const_ptr.rs:48-50`, same pin) or
   `core::ptr::mut_ptr::<impl *mut T>::cast::<U>` (`.mut`,
-  `library/core/src/ptr/mut_ptr.rs:31-33`, same pin). With `.mut`, it is also
-  `core::ptr::NonNull::<T>::cast::<U>` and `NonNull::<T>::as_ptr` on the
-  `*mut T` model of `NonNull<T>`, both of which keep the address and
-  provenance (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin).
+  `library/core/src/ptr/mut_ptr.rs:31-33`, same pin). With `.mut` and a
+  `MirTy.nonNull` argument, it is also
+  `core::ptr::NonNull::<T>::as_ptr(self) -> *mut T` (a `.rawPtr .mut`
+  destination) and `NonNull::<T>::cast::<U>(self) -> NonNull<U>` (a
+  `.nonNull` destination), both of which keep the address and provenance
+  (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin).
 - `.arrayEq elem len` is structural `<[T; N] as PartialEq>::eq`
   (`library/core/src/array/equality.rs`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
@@ -272,7 +303,10 @@ Every other external `Call` remains `.unsupported`.
   (`library/core/src/ptr/mod.rs:1596-1636`, same pin; see `execCoreCallOp`),
   constructing `*const [T]` / `*mut [T]` carrying the data pointer's address
   and provenance plus `len` metadata with no dereference, bounds, null, or
-  alignment checks.
+  alignment checks. With `.mut` and a `MirTy.nonNull` data argument, it is
+  also `NonNull::<[T]>::slice_from_raw_parts(data: NonNull<T>, len: usize)`
+  (`library/core/src/ptr/non_null.rs:1445-1448`, same pin), which returns a
+  `NonNull<[T]>` with `data`'s (non-null) address and provenance.
 - `.ptrIsAligned mutability pointee` models `<*const T>::is_aligned` and
   `<*mut T>::is_aligned` (`library/core/src/ptr/const_ptr.rs:1332`,
   `library/core/src/ptr/mut_ptr.rs:1598`; see `execCoreCallOp`).
@@ -307,8 +341,33 @@ Every other external `Call` remains `.unsupported`.
   (`library/core/src/ptr/mod.rs:1316`, `mut_ptr.rs:1508`; see `execPtrSwap`
   and `execCoreContractOpInfallible`).
 - `.nonNullNewUnchecked pointee` models
-  `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T)` on the `*mut T` model
-  of `NonNull<T>` (`library/core/src/ptr/non_null.rs:230-239`, same pin; see
+  `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T) -> NonNull<T>`
+  (`library/core/src/ptr/non_null.rs:230-239`, same pin; see
+  `execCoreCallOp`).
+- `.nonNullNew pointee` models
+  `core::ptr::NonNull::<T>::new(ptr: *mut T) -> Option<NonNull<T>>`
+  (`library/core/src/ptr/non_null.rs:266-273`, same pin; see
+  `execCoreCallOp`).
+- `.nonNullAsRef mutability pointee` models
+  `core::ptr::NonNull::<T>::as_ref(&self) -> &T` (`.shared`,
+  `library/core/src/ptr/non_null.rs:437-442`, same pin) and
+  `NonNull::<T>::as_mut(&mut self) -> &mut T` (`.mut`,
+  `library/core/src/ptr/non_null.rs:475-479`, same pin; see `execCoreCallOp`).
+- `.nonNullEq pointee` models `<NonNull<T> as PartialEq>::eq(&self, &Self)`
+  (`library/core/src/ptr/non_null.rs:1710-1716`, same pin; see
+  `execCoreCallOp`).
+- `.ptrAsRef ptrMutability refMutability pointee` models
+  `<*const T>::as_ref(self) -> Option<&T>` (`.shared`, `.shared`;
+  `library/core/src/ptr/const_ptr.rs:266-270`, same pin),
+  `<*mut T>::as_ref(self) -> Option<&T>` (`.mut`, `.shared`;
+  `library/core/src/ptr/mut_ptr.rs:262-266`, same pin), and
+  `<*mut T>::as_mut(self) -> Option<&mut T>` (`.mut`, `.mut`;
+  `library/core/src/ptr/mut_ptr.rs:583-587`, same pin; see `execCoreCallOp`).
+- `.ptrAdd mutability pointee` models `<*const T>::add` and `<*mut T>::add`
+  (see `Trusted.MirSemantics.ptrAddInMem`). With `.mut` and a `MirTy.nonNull`
+  argument and destination, it is also
+  `core::ptr::NonNull::<T>::add(self, count: usize) -> NonNull<T>`
+  (`library/core/src/ptr/non_null.rs:648-657`, same pin; see
   `execCoreCallOp`).
 - `.panicAbort` is a diverging call (`target = none`) to
   `core::panicking::{panic, panic_nounwind}` taking its evaluated shared
@@ -328,6 +387,16 @@ Every other external `Call` remains `.unsupported`.
   as_ptr, get, set, replace, get_mut, into_inner}` (`library/core/src/cell.rs`,
   same pin) under Profile v3 Tree Borrows (`MirProfileV3Tb`), failing closed
   with `.fault .unsupported` in Profile v2.
+- `.maybeUninitUninit`, `.maybeUninitNew`, `.maybeUninitZeroed`,
+  `.maybeUninitWrite`, `.maybeUninitAsPtr`, `.maybeUninitAsMutPtr`,
+  `.maybeUninitAssumeInit`, `.maybeUninitAssumeInitRead`,
+  `.maybeUninitAssumeInitRef`, and `.maybeUninitAssumeInitMut` model
+  `core::mem::MaybeUninit::<T>::{uninit, new, zeroed, write, as_ptr,
+  as_mut_ptr, assume_init, assume_init_read, assume_init_ref,
+  assume_init_mut}` (`library/core/src/mem/maybe_uninit.rs`, same pin) for a
+  pointer-free, `Freeze` data type `T = ty`. `MaybeUninit<T>` is the
+  `.union_` with fields `[.unit, ManuallyDrop<T>]` and `T`'s layout (see
+  `isMaybeUninitTyV2` and `execCoreCallOp`).
 
 Each semantic definition cited above quotes the corresponding `core` safety
 contract at `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`. -/
@@ -385,12 +454,23 @@ inductive CoreCallOp where
   | manuallyDropNew (ty : MirTy)
   | manuallyDropIntoInner (ty : MirTy)
   | manuallyDropDeref (mutability : Mutability) (ty : MirTy)
+  | maybeUninitUninit (ty : MirTy)
+  | maybeUninitNew (ty : MirTy)
+  | maybeUninitZeroed (ty : MirTy)
+  | maybeUninitWrite (ty : MirTy)
+  | maybeUninitAsPtr (ty : MirTy)
+  | maybeUninitAsMutPtr (ty : MirTy)
+  | maybeUninitAssumeInit (ty : MirTy)
+  | maybeUninitAssumeInitRead (ty : MirTy)
+  | maybeUninitAssumeInitRef (ty : MirTy)
+  | maybeUninitAssumeInitMut (ty : MirTy)
   | memSizeOf (ty : MirTy)
   | memZeroed (ty : MirTy)
   | memSizeOfVal (pointee : MirTy)
   | memAlignOfVal (pointee : MirTy)
   | strAsBytes
   | fmtWriteStr
+  | fnAddrEq
   | ptrCast (mutability : Mutability)
   | optionIsSome (inner : MirTy)
   | optionIsNone (inner : MirTy)
@@ -472,6 +552,22 @@ inductive CoreCallOp where
   | simdSplat (ty : MirTy)
   | simdFromArray (ty : MirTy)
   | simdToArray (ty : MirTy)
+  | simdAdd (ty : MirTy)
+  | simdSub (ty : MirTy)
+  | simdMul (ty : MirTy)
+  | simdDiv (ty : MirTy)
+  | simdRem (ty : MirTy)
+  | simdShl (ty : MirTy)
+  | simdShr (ty : MirTy)
+  | simdAnd (ty : MirTy)
+  | simdOr (ty : MirTy)
+  | simdXor (ty : MirTy)
+  | simdEq (ty : MirTy)
+  | simdNe (ty : MirTy)
+  | simdLt (ty : MirTy)
+  | simdLe (ty : MirTy)
+  | simdGt (ty : MirTy)
+  | simdGe (ty : MirTy)
   | atomicNew (inner : MirTy)
   | atomicLoad (inner : MirTy)
   | atomicStore (inner : MirTy)
@@ -493,6 +589,11 @@ inductive CoreCallOp where
   | spinLoop
   | resultIsOk (okTy errTy : MirTy)
   | resultIsErr (okTy errTy : MirTy)
+  | nonNullNew (pointee : MirTy)
+  | nonNullAsRef (mutability : Mutability) (pointee : MirTy)
+  | nonNullEq (pointee : MirTy)
+  | ptrAsRef (ptrMutability : Mutability) (refMutability : Mutability)
+      (pointee : MirTy)
 
 /-- Closed set of `core::num` primitive arithmetic operations supported via
 pinned sysroot-body lowering (verified at capture time against `core`'s

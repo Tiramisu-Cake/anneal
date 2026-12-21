@@ -533,7 +533,7 @@ mutual
       tyListDynTraitIdsAdmittedV2 vtables fs
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p
-    | .unsafeCell p | .atomic p =>
+    | .unsafeCell p | .atomic p | .nonNull p =>
       tyDynTraitIdsAdmittedV2 vtables p
     | .recAdt _ defn => tyDynTraitIdsAdmittedV2 vtables defn
     | .bool
@@ -704,7 +704,12 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .manuallyDropNew ty
   | .manuallyDropIntoInner ty
   | .manuallyDropDeref _ ty
+  | .maybeUninitUninit ty | .maybeUninitNew ty | .maybeUninitZeroed ty
+  | .maybeUninitWrite ty | .maybeUninitAsPtr ty | .maybeUninitAsMutPtr ty
+  | .maybeUninitAssumeInit ty | .maybeUninitAssumeInitRead ty
+  | .maybeUninitAssumeInitRef ty | .maybeUninitAssumeInitMut ty
   | .nonNullNewUnchecked ty
+  | .nonNullNew ty | .nonNullAsRef _ ty | .nonNullEq ty | .ptrAsRef _ _ ty
   | .unsafeCellNew ty | .unsafeCellGet ty | .unsafeCellRawGet ty
   | .unsafeCellGetMut ty | .unsafeCellIntoInner ty
   | .cellNew ty | .cellAsPtr ty | .cellGet ty | .cellSet ty
@@ -717,7 +722,11 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .atomicIntoInner ty
   | .arrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
   | .partialEqNe ty | .scalarClone ty
-  | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
+  | .simdSplat ty | .simdFromArray ty | .simdToArray ty
+  | .simdAdd ty | .simdSub ty | .simdMul ty | .simdDiv ty | .simdRem ty
+  | .simdShl ty | .simdShr ty | .simdAnd ty | .simdOr ty | .simdXor ty
+  | .simdEq ty | .simdNe ty | .simdLt ty | .simdLe ty | .simdGt ty
+  | .simdGe ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
   | .tryBranchResult ok err | .fromResidualResult ok err
   | .resultIsOk ok err | .resultIsErr ok err =>
@@ -736,6 +745,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
   | .nonZeroGet _ _ | .nonZeroNew _ _ | .nonZeroNewUnchecked _ _
   | .cmpMin _ _ | .cmpMax _ _ | .strAsBytes | .ptrCast _ | .cmpClamp _ _ | .fmtWriteStr
+  | .fnAddrEq
   | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _ | .unitPartialEq _
   | .usizeUncheckedSub
   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .intToBeBytes _ _
@@ -873,6 +883,19 @@ noncomputable def MirBodyAdmittedV2 (p : Program) (body : Body) : Bool :=
 /-- Profile v2 verification judgment for a single body `body` at index `defId`
 in `p`, quantifying over both `q.args` and caller-supplied heap/stack memory
 `q.callerMem`.
+
+`BodyVerifiedV2` is an internal building block, not a complete per-body
+obligation. It establishes that `body` executes without undefined behavior
+under its own `safetyPre`, but it does not discharge the safety precondition
+of any intra-crate `unsafe fn` that `body` calls: `bodyCallAdmittedV2` admits
+such callees, and their bodies run inside the caller's execution without
+checking the callee's `specs.safety`. The complete per-body obligation is
+`BodyVerifiedWithCallSafetyV2`, which adds `CallSiteSafetyV2` whenever
+`programHasUnsafeCallV2 p = true`. `ProgramVerifiedV2` (and through it
+`CrateTheoremV2` and `UnitTheoremV2`) quantifies over
+`BodyVerifiedWithCallSafetyV2`, never over `BodyVerifiedV2` directly, and the
+target audit rejects a canonical root that does otherwise
+(`TrustedBoundary.verifyCallSafetyWiring`).
 
 Profile v2 does not model Rust's aliasing rules (Stacked Borrows or Tree
 Borrows). Reference validity and mutable-reference disjointness are checked
@@ -1121,8 +1144,11 @@ well-formedness checks and fail-closed boundaries intact. -/
 /-- Static admission for executable Tree Borrows bodies
 (`mirProfileVersion = 3`): identical to `BodyStaticAdmittedV2` except lifting
 `!bodyMixesRefsAndRawPtrsV2` (while still rejecting
-`bodyMixesHeapHandleAndRawPtrTb` for `Vec`/`Box` encapsulation) and permitting
-`isSupportedTbLocalTy`. -/
+`bodyMixesHeapHandleAndRawPtrTb` for `Vec`/`Box` encapsulation), permitting
+`isSupportedTbLocalTy`, and lifting `!bodyHasNestedRefSignatureV2`: entry and
+return validity (`entryRefsValidTb`) follows references stored behind
+references (`tbEntryNestedRefsValid`), so `&mut &mut T` and
+`&mut StructWithRef` signatures keep complete pointee validity checks. -/
 noncomputable def BodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
   Nat.beq p.pointerWidthBits 64 &&
     Nat.beq p.mirProfileVersion 3 &&
@@ -1133,7 +1159,6 @@ noncomputable def BodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
     discriminantTypesValidV2 body &&
     castTypesValid body &&
     assertConditionTypesValid body &&
-    !bodyHasNestedRefSignatureV2 body &&
     bodyFakeAddressOfValidV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb body &&
@@ -1147,7 +1172,6 @@ noncomputable def StubBodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
     !stringIsEmpty body.identity &&
     body.isExternal && body.basicBlocks.isEmpty &&
     Nat.beq body.locals.length (body.argumentCount + 1) &&
-    !bodyHasNestedRefSignatureV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb body &&
     !(bodyHasRawPtrLocalTb body && vtablesHaveHeapHandleTb p.vtables) &&
@@ -1158,10 +1182,17 @@ noncomputable def MirBodyAdmittedTb (p : Program) (body : Body) : Bool :=
   if body.isExternal then StubBodyStaticAdmittedTb p body
   else BodyStaticAdmittedTb p body
 
-/-- Choice admissibility under `StateTb`. -/
-noncomputable def ValidChoiceTb (_p : Program) (_s : StateTb)
+/-- Choice admissibility under `StateTb`: deterministic (`c = 0`) at every
+state except a provenance-bearing function-pointer `==`/`!=` statement or a
+returning `CoreCallOp.fnAddrEq` terminator (`isFnPtrChoiceStepTb`), where
+`c ∈ {0, 1}` models the comparison result `false` or `true`. Always inhabited
+by `c = 0`. -/
+noncomputable def ValidChoiceTb (p : Program) (s : StateTb)
     (c : Choice) : Prop :=
-  c = 0
+  if isFnPtrChoiceStepTb p s = true then
+    c = 0 ∨ c = 1
+  else
+    c = 0
 
 /-- Single-step relation under `StateTb`. -/
 noncomputable def StepTbWith (p : Program) (progMeta : TbProgramMeta)
@@ -1229,9 +1260,10 @@ noncomputable def ValidEntryArgsTbWith (entryMeta : TbTypeMeta)
   else
     ownedTreeOkWithVTablesV2 body.vtables tbEntryMem paramTys q.args = true
 
-/-- Zero-meta entry domain predicate used by `MirProfileV3Tb`. -/
+/-- Entry domain predicate used by `MirProfileV3Tb`, reading per-body Tree
+Borrows type metadata directly from `body.tbMeta`. -/
 noncomputable def ValidEntryArgsTb (body : Body) (q : Query) : Prop :=
-  ValidEntryArgsTbWith { localFacts := [] } body q
+  ValidEntryArgsTbWith body.tbMeta body q
 
 /-- Call-site safety-precondition discharge obligation for Profile v3 Tree
 Borrows (`MirProfileV3Tb`): whenever a reachable step `s → s'` from `(p, q)`

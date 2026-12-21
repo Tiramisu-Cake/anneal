@@ -29,8 +29,9 @@ use super::{
     Result,
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
     calls::{
-        CoreRange, core_def_path, core_or_alloc_def_path, core_range, is_core_manually_drop_adt,
-        is_core_option, is_global_allocator, top_level_non_null_ty,
+        CoreRange, cell_ref_non_null_field_ty, core_def_path, core_or_alloc_def_path, core_range,
+        is_core_manually_drop_adt, is_core_maybe_uninit_adt, is_core_option, is_global_allocator,
+        non_null_ty,
     },
     canonical_def_path,
     generics::{
@@ -484,7 +485,8 @@ pub(super) fn enum_tag_repr<'tcx>(
 /// Cross-check `rustc`'s monomorphized layout for an addressable Profile v2
 /// `core::option::Option<T>` (either a supported scalar/unit/int payload where
 /// `elem.is_sized_no_ref() && elem.is_option_payload_supported_v2()` or a
-/// niche-encoded owned handle `Box<T>`, `Box<[T]>`, or `Vec<T>`) against the
+/// niche-encoded owned handle `Box<T>`, `Box<[T]>`, or `Vec<T>`, or a
+/// null-niche `NonNull<T>`) against the
 /// exact size, alignment, tag encoding, tag offset, payload offset, and
 /// variant discriminants assumed by `Trusted.MirSemantics.{Layout,Bytes,Step}`.
 pub(super) fn verify_addressable_option_layout<'tcx>(
@@ -580,9 +582,11 @@ pub(super) fn verify_addressable_option_layout<'tcx>(
                 ));
             }
         }
-        ir::Ty::Box { .. } | ir::Ty::Vec { .. } => {
+        ir::Ty::Box { .. } | ir::Ty::Vec { .. } | ir::Ty::NonNull { .. } => {
             let kind = match elem {
-                ir::Ty::Box { .. } => ir::OptionHandleNicheKind::Box,
+                // `Option<NonNull<T>>` has the null-pointer niche of
+                // `Option<Box<T>>`: tag at offset 0, `None` = 0.
+                ir::Ty::Box { .. } | ir::Ty::NonNull { .. } => ir::OptionHandleNicheKind::Box,
                 ir::Ty::Vec { .. } => ir::OptionHandleNicheKind::Vec,
                 _ => unreachable!(),
             };
@@ -623,18 +627,14 @@ pub(super) fn verify_addressable_option_layout<'tcx>(
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/util.rs#L35-L39
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1433-L1443
 ///
-/// A `core::ptr::NonNull<T>` is admitted only here, at the top level of a
-/// type, never through [`ty_in`] (see [`top_level_non_null_ty`]).
+/// A `core::ptr::NonNull<T>` lowers to [`ir::Ty::NonNull`] in every type
+/// position (see [`non_null_ty`]).
 pub fn ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
-    if let Some(non_null) = top_level_non_null_ty(tcx, t) {
-        return non_null;
-    }
     ty_in(tcx, t, &mut Vec::new())
 }
 
 /// Translate `t` in a nested type position (inside tuples, arrays, slices,
-/// structs, references, raw pointers, `Box`, `Vec`, cast targets, etc.), where
-/// top-level `core::ptr::NonNull<T>` is refused via [`ty_in`].
+/// structs, references, raw pointers, `Box`, `Vec`, cast targets, etc.).
 pub(crate) fn ty_nested<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
     ty_in(tcx, t, &mut Vec::new())
 }
@@ -665,6 +665,12 @@ pub(super) fn ty_in<'tcx>(
     t: ty::Ty<'tcx>,
     visiting: &mut Vec<RecVisit>,
 ) -> Result<ir::Ty> {
+    // `core::ptr::NonNull<T>` is the first-class `MirTy.nonNull` wherever it
+    // occurs; the admission rules of the enclosing type decide whether that
+    // position is supported (`ir::Ty::is_supported_v2_local`).
+    if let Some(non_null) = non_null_ty(tcx, t, visiting) {
+        return non_null;
+    }
     // Every admitted value must fit the owned scalar representation. Rejecting
     // a type is deliberate: replacing a pointer, payload, or unmodeled
     // aggregate with a machine word would assign semantics the proof model does
@@ -1052,6 +1058,17 @@ pub(super) fn ty_in<'tcx>(
         {
             manually_drop_ty(tcx, t, adt, args, visiting)
         }
+        // `core::mem::MaybeUninit<T>` (`#[lang = "maybe_uninit"]`,
+        // `#[repr(transparent)] pub union MaybeUninit<T> { uninit: (), value:
+        // ManuallyDrop<T> }`,
+        // `library/core/src/mem/maybe_uninit.rs:351-358`, `rust-lang/rust`
+        // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`). Capture lowers it to
+        // the synthetic `MirTy.union_` `[.unit, ManuallyDrop<T>]` with `T`'s
+        // layout, admitting only pointer-free `Freeze` data `T`
+        // ([`maybe_uninit_ty`]).
+        ty::Adt(adt, args) if args.len() == 1 && is_core_maybe_uninit_adt(tcx, adt) => {
+            maybe_uninit_ty(tcx, t, adt, args, visiting)
+        }
         // `core::marker::PhantomData<T>` (`#[lang = "phantom_data"]`) lowers to
         // `MirTy.unit` after verifying concreteness, `Freeze`, `Unpin`, and a
         // 1-aligned ZST layout. Enclosing ADTs check `is_freeze`, `is_unpin`,
@@ -1077,13 +1094,29 @@ pub(super) fn ty_in<'tcx>(
             if !elem.is_sized() {
                 return Err(format!("unsized Option payload in {t:?} is unsupported"));
             }
-            if matches!(elem, ir::Ty::Box { .. } | ir::Ty::Vec { .. })
+            if matches!(elem, ir::Ty::Box { .. } | ir::Ty::Vec { .. } | ir::Ty::NonNull { .. })
                 || (elem.is_sized_no_ref() && elem.is_option_payload_supported_v2())
             {
                 verify_addressable_option_layout(tcx, t, adt, &elem)?;
             }
             let owned = elem.is_owned_data();
+            // Under Tree Borrows, an `Option` of a reference or raw pointer
+            // that the model gives no `MirTy.option` layout (`Option<&T>`,
+            // `Option<&mut T>`, `Option<&str>`, `Option<&[T]>`) is a payload
+            // enum with `rustc`'s null-niche layout instead, so it can live in
+            // memory as a struct field (`inflate::State.head:
+            // Option<&mut gz_header>`). The choice depends only on `T` and the
+            // program's aliasing mode, so every occurrence of an `Option<T>` in
+            // a program gets the same type, and Profile v2 programs are
+            // unchanged.
+            let ptr_like = matches!(elem, ir::Ty::Ref { .. } | ir::Ty::RawPtr { .. });
             let option = ir::Ty::Option { elem: Box::new(elem) };
+            if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3
+                && ptr_like
+                && option.v2_layout().is_none()
+            {
+                return adt_enum_ty(tcx, t, adt, args, std_adt_id(t), false, visiting);
+            }
             // `Option<T>` is `MirTy.option` when the model gives that a
             // layout (`Trusted.MirSemantics.layoutOfTyV2`, mirrored by
             // `ir::Ty::v2_layout`) or `T` is not owned data (such as `&T`,
@@ -1299,9 +1332,12 @@ pub(super) fn ty_in<'tcx>(
             Ok(ir::Ty::Enum(ety))
         }
         // Non-generic structs (`args` has at most lifetime regions, and
-        // `predicates_of` is empty) "defined in the crate currently being
-        // compiled" (`is_local()`) map to `Trusted.MirAst.MirTy.struct_`,
-        // keyed by `struct_id` like enums.
+        // `predicates_of` has at most outlives predicates) "defined in the
+        // crate currently being compiled" (`is_local()`) map to
+        // `Trusted.MirAst.MirTy.struct_`, keyed by `struct_id` like enums.
+        // Outlives predicates, including the ones rustc infers for a field
+        // such as `state: &'a mut State<'a>` (`State<'a>: 'a`), constrain only
+        // lifetimes, which are erased before layout and monomorphization.
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_span/src/def_id.rs#L291-L295
         ty::Adt(adt, args)
             if adt.did().is_local()
@@ -1312,7 +1348,12 @@ pub(super) fn ty_in<'tcx>(
                     .own_params
                     .iter()
                     .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
-                && tcx.predicates_of(adt.did()).predicates.is_empty() =>
+                && tcx.predicates_of(adt.did()).predicates.iter().all(|(clause, _)| {
+                    matches!(
+                        clause.kind().skip_binder(),
+                        ty::ClauseKind::RegionOutlives(..) | ty::ClauseKind::TypeOutlives(..)
+                    )
+                }) =>
         {
             if visiting.iter().any(|v| v.did == adt.did()) {
                 return Err(format!(
@@ -2428,6 +2469,7 @@ pub(super) fn adt_enum_ty<'tcx>(
         .map_err(|_| format!("enum size overflows usize in {t:?}"))?;
     let align_log2 = layout.align.abi.bytes().trailing_zeros();
     let cx = rustc_middle::ty::layout::LayoutCx::new(tcx, typing_env);
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
     let mut variants = Vec::with_capacity(n);
     for (vidx, variant) in adt.variants().iter_enumerated() {
         // Never call `layout.for_variant` on `Variants::Empty` (rustc panics).
@@ -2482,12 +2524,16 @@ pub(super) fn adt_enum_ty<'tcx>(
             // pass this shallow walk and are then rejected fail-closed by
             // [`StructTy::try_new_variant`] / [`Ty::is_owned_data`] /
             // [`Ty::is_ref_enum_field_v2`].
+            // Under Tree Borrows a variant field may also be any reference or
+            // raw pointer that [`ir::StructTy::try_new_variant_tb`] admits
+            // (`Option<&mut T>`, `Result<&mut T, E>`), since the model tracks
+            // their tags in memory.
             let no_ptr = |t: ty::Ty<'tcx>| !contains_value_ptr_or_ref(tcx, t);
             let shared_ref_field = matches!(
                 field_raw.kind(),
                 ty::Ref(_, pointee, Mutability::Not) if no_ptr(*pointee)
             );
-            if !shared_ref_field && !no_ptr(field_raw) {
+            if !tree_borrows && !shared_ref_field && !no_ptr(field_raw) {
                 return Err(format!(
                     "enum field {index:?} of type {field_raw:?} contains a reference or raw \
                      pointer, which is outside the Profile v2 data fragment: {t:?}"
@@ -2524,6 +2570,14 @@ pub(super) fn adt_enum_ty<'tcx>(
         }
         let sty = if variant_uninhabited {
             ir::StructTy::try_new_uninhabited_variant(
+                variant_struct_id(id, vidx.as_usize()),
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
+        } else if tree_borrows {
+            ir::StructTy::try_new_variant_tb(
                 variant_struct_id(id, vidx.as_usize()),
                 size,
                 align_log2,
@@ -2757,6 +2811,74 @@ fn manually_drop_ty<'tcx>(
     Ok(ir::Ty::Struct(sty))
 }
 
+/// Translate sysroot `core::mem::MaybeUninit<T>` into the synthetic
+/// `MirTy.union_` `[.unit, ManuallyDrop<T>]` keyed by [`std_adt_key`].
+///
+/// In the pinned sysroot (`library/core/src/mem/maybe_uninit.rs:351-358`,
+/// `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+///
+/// > `#[lang = "maybe_uninit"] #[derive(Copy)] #[repr(transparent)]
+/// > #[rustc_pub_transparent] pub union MaybeUninit<T> { uninit: (), value:
+/// > ManuallyDrop<T>, }`
+///
+/// [`union_ty_with_args`] translates both fields (`()` to `.unit` and
+/// `ManuallyDrop<T>` via [`manually_drop_ty`]) and verifies `rustc`'s
+/// `layout_of`. Capture admits only a concrete, sized, inhabited `T` whose
+/// translation is pointer-free, function-pointer-free Profile v2 data
+/// ([`ir::Ty::is_supported_v2_data`]) and a `Freeze` `MaybeUninit<T>`; every
+/// other `T` (references, raw pointers, heap handles, `UnsafeCell`/atomics)
+/// fails closed, and [`ir::UnionTy::is_maybe_uninit_of`] must hold of the
+/// result.
+fn maybe_uninit_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    visiting: &mut Vec<RecVisit>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if !adt.repr().transparent() {
+        return Err(format!("non-transparent MaybeUninit layout is unsupported: {t:?}"));
+    }
+    if t.has_non_region_param() || t.has_non_region_infer() || t.references_error() {
+        return Err(format!("non-concrete MaybeUninit is unsupported: {t:?}"));
+    }
+    let inner_raw = args
+        .first()
+        .and_then(|arg| arg.as_type())
+        .ok_or_else(|| format!("missing MaybeUninit type argument: {t:?}"))?;
+    let inner_raw = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(inner_raw))
+        .map_err(|_| format!("unnormalizable MaybeUninit inner type in {t:?}"))?;
+    if !inner_raw.is_sized(tcx, typing_env) {
+        return Err(format!("MaybeUninit of an unsized type is unsupported: {t:?}"));
+    }
+    if contains_value_ptr_or_ref(tcx, inner_raw) {
+        return Err(format!(
+            "MaybeUninit of a type holding a reference or raw pointer is unsupported \
+            : {t:?}"
+        ));
+    }
+    if t.has_unsafe_fields() || !t.is_freeze(tcx, typing_env) {
+        return Err(format!(
+            "MaybeUninit of an interior-mutable (`!Freeze`) type is unsupported: {t:?}"
+        ));
+    }
+    let inner_ty = ty_in(tcx, inner_raw, visiting)?;
+    if !inner_ty.is_supported_v2_data() || inner_ty.has_fn_ptr_v2() {
+        return Err(format!(
+            "MaybeUninit payload {inner_ty:?} is outside the pointer-free Profile v2 data \
+             fragment: {t:?}"
+        ));
+    }
+    let key = std_adt_key(tcx.erase_and_anonymize_regions(t));
+    let mu = union_ty_with_args(tcx, t, adt, args, StructIdentity::Synthetic(key), visiting)?;
+    match &mu {
+        ir::Ty::Union(uty) if uty.is_maybe_uninit_of(&inner_ty) => Ok(mu),
+        _ => Err(format!("unexpected MaybeUninit lowering {mu:?} of {t:?}")),
+    }
+}
+
 /// Identity source for a lowered [`ir::StructTy`]: a non-generic crate-local
 /// nominal struct keyed by [`struct_id`], a concrete instantiation of a
 /// generic crate-local struct keyed by its canonical pre-hash string
@@ -2935,17 +3057,28 @@ pub(super) fn struct_ty_with_args<'tcx>(
     let size = usize::try_from(layout.size.bytes())
         .map_err(|_| format!("struct size overflows usize in {t:?}"))?;
     let align_log2 = layout.align.abi.bytes().trailing_zeros();
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
     let sty = match identity {
+        StructIdentity::Local(id) if tree_borrows => {
+            ir::StructTy::try_new_ptr_or_ref_tb(id, size, align_log2, field_offsets, fields)
+        }
         StructIdentity::Local(id) => {
             ir::StructTy::try_new_ptr_or_ref(id, size, align_log2, field_offsets, fields)
+        }
+        StructIdentity::LocalInstance(key) if tree_borrows => {
+            ir::StructTy::try_new_synthetic_ptr_or_ref_tb(
+                key,
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
         }
         StructIdentity::LocalInstance(key) => {
             ir::StructTy::try_new_synthetic_ptr_or_ref(key, size, align_log2, field_offsets, fields)
         }
         StructIdentity::Synthetic(key) => {
-            if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3
-                && !fields.iter().all(ir::Ty::is_owned_data)
-            {
+            if tree_borrows && !fields.iter().all(ir::Ty::is_owned_data) {
                 ir::StructTy::try_new_synthetic_tb(key, size, align_log2, field_offsets, fields)
             } else {
                 ir::StructTy::try_new_synthetic(key, size, align_log2, field_offsets, fields)
@@ -3008,7 +3141,7 @@ fn sysroot_cell_ref_ty<'tcx>(
             .layout_of(typing_env.as_query_input(field_raw))
             .map_err(|err| format!("failed to compute layout for {field_raw:?}: {err}"))?;
         let field_ty = if !is_borrow_guard
-            && let Some(nn_res) = super::calls::top_level_non_null_ty(tcx, field_raw)
+            && let Some(nn_res) = cell_ref_non_null_field_ty(tcx, field_raw)
         {
             nn_res?
         } else if !is_borrow_guard

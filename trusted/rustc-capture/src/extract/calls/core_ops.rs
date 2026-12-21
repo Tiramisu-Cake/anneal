@@ -17,7 +17,7 @@ use crate::extract::types::{current_aliasing_mode, ty, ty_in, ty_nested};
 use crate::ir::{self, IntTy, IntWidth};
 
 use super::{
-    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp, parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call, try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call, try_verify_sysroot_partial_eq_call,
+    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_core_maybe_uninit_adt, is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp, parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call, try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call, try_verify_sysroot_partial_eq_call,
 };
 
 /// Verify that `rustc`'s computed layout for `raw_ty` is sized and agrees in
@@ -194,7 +194,75 @@ fn try_manually_drop_core_call_op<'tcx>(
     Ok(None)
 }
 
-/// Classify sysroot `core::sync::atomic` operations, `core::hint::spin_loop`,
+/// Classify the sysroot inherent `core::mem::MaybeUninit::<T>::{uninit, new,
+/// zeroed, write, as_ptr, as_mut_ptr, assume_init, assume_init_read,
+/// assume_init_ref, assume_init_mut}` calls into
+/// [`ir::CoreCallOp`], failing closed on every other inherent
+/// `MaybeUninit` method and on payloads that are not pointer-free data (the
+/// `MaybeUninit<T>` type must lower through [`crate::extract::types`]'s
+/// pointer-free check and satisfy [`ir::UnionTy::is_maybe_uninit_of`]).
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/mem/maybe_uninit.rs#L384-L1017
+fn try_maybe_uninit_core_call_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    if def_id.is_local()
+        || Some(def_id.krate) != sysroot_core_crate(tcx)
+        || tcx.trait_of_assoc(def_id).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(impl_did) = tcx.impl_of_assoc(def_id) else {
+        return Ok(None);
+    };
+    let impl_self = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+    let ty::Adt(adt, impl_args) = *impl_self.kind() else {
+        return Ok(None);
+    };
+    if !is_core_maybe_uninit_adt(tcx, adt) {
+        return Ok(None);
+    }
+    let name = tcx.item_name(def_id);
+    // Only `impl<T> MaybeUninit<T>` (`maybe_uninit.rs:384`) defines the
+    // admitted methods; `impl<T, const N: usize> MaybeUninit<[T; N]>` and
+    // every other inherent method stay refused.
+    if impl_args.len() != 1
+        || !matches!(impl_args[0].as_type().map(|t| t.kind()), Some(ty::Param(_)))
+    {
+        return Err(format!("unsupported MaybeUninit inherent method `{name}`"));
+    }
+    type MakeOp = fn(ir::Ty) -> ir::CoreCallOp;
+    let make: MakeOp = match name.as_str() {
+        "uninit" => |ty| ir::CoreCallOp::MaybeUninitUninit { ty },
+        "new" => |ty| ir::CoreCallOp::MaybeUninitNew { ty },
+        "zeroed" => |ty| ir::CoreCallOp::MaybeUninitZeroed { ty },
+        "write" => |ty| ir::CoreCallOp::MaybeUninitWrite { ty },
+        "as_ptr" => |ty| ir::CoreCallOp::MaybeUninitAsPtr { ty },
+        "as_mut_ptr" => |ty| ir::CoreCallOp::MaybeUninitAsMutPtr { ty },
+        "assume_init" => |ty| ir::CoreCallOp::MaybeUninitAssumeInit { ty },
+        "assume_init_read" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitRead { ty },
+        "assume_init_ref" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitRef { ty },
+        "assume_init_mut" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitMut { ty },
+        _ => return Err(format!("unsupported MaybeUninit inherent method `{name}`")),
+    };
+    let inner_raw = fn_args
+        .first()
+        .and_then(|a| a.as_type())
+        .ok_or_else(|| format!("missing MaybeUninit inner type in `{name}`"))?;
+    let inner_raw = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(inner_raw))
+        .map_err(|_| format!("unnormalizable MaybeUninit inner type {inner_raw:?}"))?;
+    let inner_ty = ty_nested(tcx, inner_raw)?;
+    let mu_raw = ty::Ty::new_adt(tcx, adt, tcx.mk_args(&[inner_raw.into()]));
+    let mu_ty = ty_nested(tcx, mu_raw)?;
+    if !matches!(&mu_ty, ir::Ty::Union(uty) if uty.is_maybe_uninit_of(&inner_ty)) {
+        return Err(format!("unsupported MaybeUninit::{name} inner type {inner_ty:?}"));
+    }
+    verify_v2_layout_matches(tcx, typing_env, "MaybeUninit", inner_raw, &inner_ty, "inner")?;
+    Ok(Some(make(inner_ty)))
+}
 /// and `core::result::Result::{is_ok, is_err}` into [`ir::CoreCallOp`].
 /// Atomic operations and fences are admitted only under `--concurrent`
 /// (`AliasingMode::ConcurrentV2`).
@@ -419,6 +487,9 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         return Ok(op);
     }
     if let Some(op) = try_manually_drop_core_call_op(tcx, typing_env, def_id, fn_args)? {
+        return Ok(op);
+    }
+    if let Some(op) = try_maybe_uninit_core_call_op(tcx, typing_env, def_id, fn_args)? {
         return Ok(op);
     }
     if let Some(op) = try_verify_sysroot_fmt_write_str_call(tcx, typing_env, def_id, fn_args)? {
@@ -684,9 +755,9 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing type argument in {path}"))?;
             let ty_ir = ty(tcx, arg_ty)?;
-            // `ty` admits a top-level `NonNull<T>` as `*mut T`, whose
-            // all-zero value (null) the model would accept; `rustc`'s
-            // `assert_zero_valid` aborts instead, so refuse it.
+            // The all-zero value of a `NonNull<T>` is null, which is not a
+            // valid value; `rustc`'s `assert_zero_valid` aborts, so refuse
+            // it here rather than leave it to the model's decode check.
             if is_zeroed && is_nonnull_ptr_ty(tcx, arg_ty) {
                 return Err(format!("unsupported {path} type {arg_ty:?}: null NonNull"));
             }
@@ -743,6 +814,19 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             }
         }
         "core::str::<impl str>::as_bytes" => Ok(ir::CoreCallOp::StrAsBytes),
+        // `core::ptr::fn_addr_eq::<T: FnPtr, U: FnPtr>(f: T, g: U) -> bool`
+        // (`library/core/src/ptr/mod.rs`). `FnPtr` is implemented only for
+        // function-pointer types; the Lean model resolves the result by a
+        // 2-way demonic choice (`Trusted.MirAst.CoreCallOp.fnAddrEq`).
+        "core::ptr::fn_addr_eq" => {
+            let is_fn_ptr =
+                |i: usize| fn_args.get(i).and_then(|a| a.as_type()).is_some_and(|t| t.is_fn_ptr());
+            if fn_args.len() == 2 && is_fn_ptr(0) && is_fn_ptr(1) {
+                Ok(ir::CoreCallOp::FnAddrEq)
+            } else {
+                Err(format!("unsupported {path} generic arguments {fn_args:?}"))
+            }
+        }
         "core::intrinsics::simd::simd_splat"
         | "core::core_simd::vector::Simd::<T, N>::splat"
         | "core::simd::Simd::<T, N>::splat" => {
@@ -825,6 +909,94 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             verify_v2_layout_matches(tcx, typing_env, &path, *simd_raw, &simd_ir, "simd")?;
             verify_v2_layout_matches(tcx, typing_env, &path, arr_raw, &arr_ir, "array")?;
             Ok(ir::CoreCallOp::SimdToArray { ty: simd_ir })
+        }
+        // `core::intrinsics::simd::simd_{add, ..., ge}<T>(T, T) -> T` (the
+        // comparisons return `U`), on integer lanes only: float lanes stay
+        // unsupported (`Trusted.MirSemantics.execSimdLanewiseV2`).
+        "core::intrinsics::simd::simd_add"
+        | "core::intrinsics::simd::simd_sub"
+        | "core::intrinsics::simd::simd_mul"
+        | "core::intrinsics::simd::simd_div"
+        | "core::intrinsics::simd::simd_rem"
+        | "core::intrinsics::simd::simd_shl"
+        | "core::intrinsics::simd::simd_shr"
+        | "core::intrinsics::simd::simd_and"
+        | "core::intrinsics::simd::simd_or"
+        | "core::intrinsics::simd::simd_xor"
+        | "core::intrinsics::simd::simd_eq"
+        | "core::intrinsics::simd::simd_ne"
+        | "core::intrinsics::simd::simd_lt"
+        | "core::intrinsics::simd::simd_le"
+        | "core::intrinsics::simd::simd_gt"
+        | "core::intrinsics::simd::simd_ge" => {
+            let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+            let sig = tcx
+                .try_normalize_erasing_regions(typing_env, bound_sig)
+                .map_err(|_| format!("failed to normalize `{path}` signature"))?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [lhs_raw, rhs_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let out_raw = sig.output();
+            let simd_ir = ty(tcx, *lhs_raw)?;
+            let rhs_ir = ty(tcx, *rhs_raw)?;
+            let out_ir = ty(tcx, out_raw)?;
+            let ir::Ty::Simd { elem: elem @ ir::SimdElemTy::Int(ity), lanes, align_log2 } =
+                &simd_ir
+            else {
+                return Err(format!("unsupported SIMD operand type {simd_ir:?} in {path}"));
+            };
+            if !ir::simd_admitted(*elem, *lanes, *align_log2) || rhs_ir != simd_ir {
+                return Err(format!(
+                    "mismatched SIMD operand types {simd_ir:?} and {rhs_ir:?} in {path}"
+                ));
+            }
+            let name = path.trim_start_matches("core::intrinsics::simd::");
+            let is_cmp = matches!(
+                name,
+                "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"
+            );
+            let out_ok = if is_cmp {
+                matches!(
+                    &out_ir,
+                    ir::Ty::Simd {
+                        elem: mask_elem @ ir::SimdElemTy::Int(mask_ity),
+                        lanes: mask_lanes,
+                        align_log2: mask_align,
+                    } if mask_ity.width == ity.width
+                        && mask_lanes == lanes
+                        && ir::simd_admitted(*mask_elem, *mask_lanes, *mask_align)
+                )
+            } else {
+                out_ir == simd_ir
+            };
+            if !out_ok {
+                return Err(format!(
+                    "mismatched SIMD result type {out_ir:?} for {simd_ir:?} in {path}"
+                ));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, *lhs_raw, &simd_ir, "simd")?;
+            verify_v2_layout_matches(tcx, typing_env, &path, out_raw, &out_ir, "simd result")?;
+            let ty = simd_ir;
+            Ok(match name {
+                "simd_add" => ir::CoreCallOp::SimdAdd { ty },
+                "simd_sub" => ir::CoreCallOp::SimdSub { ty },
+                "simd_mul" => ir::CoreCallOp::SimdMul { ty },
+                "simd_div" => ir::CoreCallOp::SimdDiv { ty },
+                "simd_rem" => ir::CoreCallOp::SimdRem { ty },
+                "simd_shl" => ir::CoreCallOp::SimdShl { ty },
+                "simd_shr" => ir::CoreCallOp::SimdShr { ty },
+                "simd_and" => ir::CoreCallOp::SimdAnd { ty },
+                "simd_or" => ir::CoreCallOp::SimdOr { ty },
+                "simd_xor" => ir::CoreCallOp::SimdXor { ty },
+                "simd_eq" => ir::CoreCallOp::SimdEq { ty },
+                "simd_ne" => ir::CoreCallOp::SimdNe { ty },
+                "simd_lt" => ir::CoreCallOp::SimdLt { ty },
+                "simd_le" => ir::CoreCallOp::SimdLe { ty },
+                "simd_gt" => ir::CoreCallOp::SimdGt { ty },
+                "simd_ge" => ir::CoreCallOp::SimdGe { ty },
+                _ => return Err(format!("unsupported core call `{path}`")),
+            })
         }
         "core::ptr::const_ptr::<impl *const T>::cast" => Ok(ir::CoreCallOp::PtrCast {
             mutability: ir::Mutability::Shared,
@@ -1062,6 +1234,37 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrIsNull {
                 mutability,
+                pointee: ty(tcx, pt)?,
+            })
+        }
+        // `<*const T>::as_ref(self) -> Option<&T>`,
+        // `<*mut T>::as_ref(self) -> Option<&T>`, and
+        // `<*mut T>::as_mut(self) -> Option<&mut T>`
+        // (`library/core/src/ptr/const_ptr.rs:266-270`,
+        // `library/core/src/ptr/mut_ptr.rs:262-266,583-587`, `rust-lang/rust`
+        // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+        // "if self.is_null() { None } else { unsafe { Some(&*self) } }" and
+        // "if self.is_null() { None } else { unsafe { Some(&mut *self) } }".
+        "core::ptr::const_ptr::<impl *const T>::as_ref"
+        | "core::ptr::mut_ptr::<impl *mut T>::as_ref"
+        | "core::ptr::mut_ptr::<impl *mut T>::as_mut" => {
+            let ptr_mutability = if path.contains("mut_ptr") {
+                ir::Mutability::Mut
+            } else {
+                ir::Mutability::Shared
+            };
+            let ref_mutability = if path.ends_with("::as_mut") {
+                ir::Mutability::Mut
+            } else {
+                ir::Mutability::Shared
+            };
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            Ok(ir::CoreCallOp::PtrAsRef {
+                ptr_mutability,
+                ref_mutability,
                 pointee: ty(tcx, pt)?,
             })
         }

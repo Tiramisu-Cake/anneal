@@ -602,6 +602,12 @@ theorem evalFloatBinOpRvalueV2_slot_inv {bl : List MirTy}
                                   cases h
                                   exact ⟨ta, lw, va, la, ma, tb, vb, hFL, rfl, hB⟩
 
+/-- A successful provenance-free function-pointer comparison
+(`evalFnPtrScalarCmpV2`) agrees with `evalBinOp`. -/
+theorem evalFnPtrScalarCmpV2_ok_evalBinOp {op : BinOp} {va vb v : Val}
+    (h : evalFnPtrScalarCmpV2 op va vb = .ok v) : evalBinOp op va vb = .ok v := by
+  cases va <;> cases vb <;> first | exact h | cases h
+
 /-- A successful function-pointer comparison evaluates both operands as
 initialized `MirTy.fnPtr` slots left to right and applies `evalBinOp`. -/
 theorem evalFnPtrCmpRvalueV2_inv {bl : List MirTy}
@@ -653,12 +659,13 @@ theorem evalFnPtrCmpRvalueV2_inv {bl : List MirTy}
                             | true => rw [hId, ite_bool_true rfl] at h; cases h
                             | false =>
                               rw [hId, ite_bool_false rfl] at h
-                              cases hC : evalBinOp op va vb with
+                              cases hC : evalFnPtrScalarCmpV2 op va vb with
                               | error e => rw [hC] at h; cases h
                               | ok r =>
                                 rw [hC] at h
                                 cases h
-                                exact ⟨lid, va, la, ma, rid, vb, rfl, hB', hC⟩
+                                exact ⟨lid, va, la, ma, rid, vb, rfl, hB',
+                                  evalFnPtrScalarCmpV2_ok_evalBinOp hC⟩
                         | _ => cases h
             | _ => cases h
 
@@ -3545,13 +3552,13 @@ theorem evalRvalueV2_discriminant_proj {bl : List MirTy}
               | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
               | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _ | recSelf _
               | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _
-              | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+              | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                 exact Function.comp False.elim eq_error_not_ok
             | bool | int _ _ | unit | never | char | str | tuple _ | ref _ _
             | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
             | rangeFrom _ | range _ | struct_ _ _ | recSelf _ | nonZero _ _ | float _
             | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _
-            | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+            | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
               exact Function.comp False.elim eq_error_not_ok
           | none =>
             dsimp only
@@ -3574,13 +3581,13 @@ theorem evalRvalueV2_discriminant_proj {bl : List MirTy}
                   | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
                   | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _ | recSelf _
                   | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _
-                  | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+                  | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                     exact Function.comp False.elim eq_error_not_ok
                 | bool | int _ _ | unit | never | char | str | tuple _ | ref _ _
                 | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
                 | rangeFrom _ | range _ | struct_ _ _ | recSelf _ | nonZero _ _ | float _
                 | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _
-                | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+                | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                   exact Function.comp False.elim eq_error_not_ok
 
 /-! ## Projected Copies -/

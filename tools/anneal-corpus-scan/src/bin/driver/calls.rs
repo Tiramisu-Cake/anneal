@@ -520,6 +520,54 @@ fn core_call_supported<'tcx>(
     }
 }
 
+/// Classify an inherent sysroot `MaybeUninit` method call, mirroring
+/// `trusted/rustc-capture`'s `extract::calls::core_ops::
+/// try_maybe_uninit_core_call_op`.
+///
+/// Returns `None` when `def` is not an inherent `MaybeUninit` method. Only the
+/// ten `impl<T> MaybeUninit<T>` methods with a `CoreCallOp` are admitted, and
+/// only when `MaybeUninit<T>` itself is an admitted pointer-free type (no
+/// type blockers).
+/// Other inherent methods, including those of `impl<T, const N: usize>
+/// MaybeUninit<[T; N]>`, are refused, as in capture. The `bool` is whether the
+/// callee is an `unsafe fn` (the `assume_init*` family).
+fn maybe_uninit_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    gargs: ty::GenericArgsRef<'tcx>,
+) -> Option<Option<(&'static str, bool)>> {
+    const SC: &str = "term_call_core_scalar_cmp_mem_option";
+    if def.is_local()
+        || Some(def.krate) != ctfe::sysroot_core_crate(tcx)
+        || tcx.trait_of_assoc(def).is_some()
+    {
+        return None;
+    }
+    let impl_did = tcx.impl_of_assoc(def)?;
+    let impl_self = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+    let ty::Adt(adt, impl_args) = *impl_self.kind() else {
+        return None;
+    };
+    if !classify::is_core_maybe_uninit(tcx, adt) {
+        return None;
+    }
+    if impl_args.len() != 1
+        || !matches!(impl_args[0].as_type().map(|t| t.kind()), Some(ty::Param(_)))
+    {
+        return Some(None);
+    }
+    let uns = match tcx.item_name(def).as_str() {
+        "uninit" | "new" | "zeroed" | "write" | "as_ptr" | "as_mut_ptr" => false,
+        "assume_init" | "assume_init_read" | "assume_init_ref" | "assume_init_mut" => true,
+        _ => return Some(None),
+    };
+    let Some(inner) = gargs.first().and_then(|a| a.as_type()) else {
+        return Some(None);
+    };
+    let mu = Ty::new_maybe_uninit(tcx, inner);
+    Some((!classify::has_ty_blockers(tcx, mu)).then_some((SC, uns)))
+}
+
 fn core_non_ptr_call_supported<'tcx>(
     tcx: TyCtxt<'tcx>,
     tenv: TypingEnv<'tcx>,
@@ -531,6 +579,9 @@ fn core_non_ptr_call_supported<'tcx>(
 ) -> Option<(&'static str, bool)> {
     if let Some(res) = core_num_op(tcx, path, gargs) {
         return Some(res);
+    }
+    if let Some(res) = maybe_uninit_call(tcx, def, gargs) {
+        return res;
     }
     let ta = |i: usize| gargs.get(i).and_then(|a| a.as_type());
     let is_usz = |t: Ty<'_>| matches!(t.kind(), ty::Uint(ty::UintTy::Usize));
@@ -640,6 +691,61 @@ fn core_non_ptr_call_supported<'tcx>(
             };
             classify::is_admitted_packed_simd_ty(tcx, simd_ty, adt, a)
                 .then_some((SC, path == "core::intrinsics::simd::simd_splat"))
+        }
+        // Lane-wise integer `core::intrinsics::simd` binary intrinsics
+        // (capture's `CoreCallOp::Simd{Add, ..., Ge}`); the comparisons
+        // return an integer mask vector of the same lane width and count.
+        "core::intrinsics::simd::simd_add"
+        | "core::intrinsics::simd::simd_sub"
+        | "core::intrinsics::simd::simd_mul"
+        | "core::intrinsics::simd::simd_div"
+        | "core::intrinsics::simd::simd_rem"
+        | "core::intrinsics::simd::simd_shl"
+        | "core::intrinsics::simd::simd_shr"
+        | "core::intrinsics::simd::simd_and"
+        | "core::intrinsics::simd::simd_or"
+        | "core::intrinsics::simd::simd_xor"
+        | "core::intrinsics::simd::simd_eq"
+        | "core::intrinsics::simd::simd_ne"
+        | "core::intrinsics::simd::simd_lt"
+        | "core::intrinsics::simd::simd_le"
+        | "core::intrinsics::simd::simd_gt"
+        | "core::intrinsics::simd::simd_ge" => {
+            let sig = tcx
+                .try_normalize_erasing_regions(tenv, tcx.fn_sig(def).instantiate(tcx, gargs))
+                .ok()?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [lhs, rhs] = sig.inputs() else {
+                return None;
+            };
+            let out = sig.output();
+            let int_simd = |t: Ty<'tcx>| {
+                let ty::Adt(adt, a) = *t.kind() else {
+                    return None;
+                };
+                if !classify::is_admitted_packed_simd_ty(tcx, t, adt, a) {
+                    return None;
+                }
+                let (lanes, lane) = t.simd_size_and_type(tcx);
+                let width = match *lane.kind() {
+                    ty::Int(i) => i.bit_width().unwrap_or(64),
+                    ty::Uint(u) => u.bit_width().unwrap_or(64),
+                    _ => return None,
+                };
+                Some((lanes, width))
+            };
+            let shape = int_simd(*lhs)?;
+            let is_cmp = matches!(
+                path,
+                "core::intrinsics::simd::simd_eq"
+                    | "core::intrinsics::simd::simd_ne"
+                    | "core::intrinsics::simd::simd_lt"
+                    | "core::intrinsics::simd::simd_le"
+                    | "core::intrinsics::simd::simd_gt"
+                    | "core::intrinsics::simd::simd_ge"
+            );
+            let out_ok = if is_cmp { int_simd(out) == Some(shape) } else { out == *lhs };
+            (*rhs == *lhs && out_ok).then_some((SC, true))
         }
         _ if tcx.item_name(def).as_str() == "write_str"
             && tcx.opt_associated_item(def).is_some_and(|item| {

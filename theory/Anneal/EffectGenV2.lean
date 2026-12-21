@@ -1890,9 +1890,30 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | cellGetMut _
     | cellIntoInner _
     | fmtWriteStr
+    | fnAddrEq
     | simdSplat _
     | simdFromArray _
-    | simdToArray _ =>
+    | simdToArray _
+    | simdAdd _
+    | simdSub _
+    | simdMul _
+    | simdDiv _
+    | simdRem _
+    | simdShl _
+    | simdShr _
+    | simdAnd _
+    | simdOr _
+    | simdXor _
+    | simdEq _
+    | simdNe _
+    | simdLt _
+    | simdLe _
+    | simdGt _
+    | simdGe _
+    | maybeUninitUninit _ | maybeUninitNew _ | maybeUninitZeroed _
+    | maybeUninitWrite _ | maybeUninitAsPtr _ | maybeUninitAsMutPtr _
+    | maybeUninitAssumeInit _ | maybeUninitAssumeInitRead _
+    | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _ =>
       cases dst with
       | mk k projs => cases projs <;> cases tgt <;> (intro hOk; cases hOk)
     | _ =>

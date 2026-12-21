@@ -334,6 +334,9 @@ fn ty_at(tys: &TyDefs, t: &Ty, indent: usize) -> String {
         Ty::Atomic { inner } => {
             format!("(Trusted.MirAst.MirTy.atomic {})", ty_at(tys, inner, indent))
         }
+        Ty::NonNull { pointee } => {
+            format!("(Trusted.MirAst.MirTy.nonNull {})", ty_at(tys, pointee, indent))
+        }
         Ty::RecAdt { id, defn } => {
             let rhs = format!("(Trusted.MirAst.MirTy.recAdt {id} {})", ty_at(tys, defn, 2));
             tys.intern(rhs)
@@ -1091,6 +1094,39 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             mutability.lean_name(),
             ty_at(tys, ty, indent)
         ),
+        CoreCallOp::MaybeUninitUninit { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitUninit {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitNew { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitNew {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitZeroed { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitZeroed {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitWrite { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitWrite {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAsPtr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAsPtr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAsMutPtr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAsMutPtr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAssumeInit { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInit {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAssumeInitRead { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitRead {})",
+            ty_at(tys, ty, indent)
+        ),
+        CoreCallOp::MaybeUninitAssumeInitRef { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitRef {})",
+            ty_at(tys, ty, indent)
+        ),
+        CoreCallOp::MaybeUninitAssumeInitMut { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitMut {})",
+            ty_at(tys, ty, indent)
+        ),
         CoreCallOp::MemSizeOf { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.memSizeOf {})", ty_at(tys, ty, indent))
         }
@@ -1105,6 +1141,7 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         }
         CoreCallOp::StrAsBytes => "Trusted.MirAst.CoreCallOp.strAsBytes".into(),
         CoreCallOp::FmtWriteStr => "Trusted.MirAst.CoreCallOp.fmtWriteStr".into(),
+        CoreCallOp::FnAddrEq => "Trusted.MirAst.CoreCallOp.fnAddrEq".into(),
         CoreCallOp::SimdSplat { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.simdSplat {})", ty_at(tys, ty, indent))
         }
@@ -1113,6 +1150,54 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         }
         CoreCallOp::SimdToArray { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.simdToArray {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdAdd { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdAdd {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdSub { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdSub {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdMul { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdMul {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdDiv { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdDiv {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdRem { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdRem {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdShl { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdShl {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdShr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdShr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdAnd { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdAnd {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdOr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdOr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdXor { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdXor {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdEq { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdEq {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdNe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdNe {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdLt { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdLt {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdLe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdLe {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdGt { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdGt {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdGe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdGe {})", ty_at(tys, ty, indent))
         }
         CoreCallOp::PtrCast { mutability } => format!(
             "(Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.{})",
@@ -1274,6 +1359,23 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.resultIsErr {} {})",
             ty_at(tys, ok_ty, indent),
             ty_at(tys, err_ty, indent)
+        ),
+        CoreCallOp::NonNullNew { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.nonNullNew {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::NonNullAsRef { mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.nonNullAsRef Trusted.MirAst.Mutability.{} {})",
+            mutability.lean_name(),
+            ty_at(tys, pointee, indent)
+        ),
+        CoreCallOp::NonNullEq { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.nonNullEq {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::PtrAsRef { ptr_mutability, ref_mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrAsRef Trusted.MirAst.Mutability.{} Trusted.MirAst.Mutability.{} {})",
+            ptr_mutability.lean_name(),
+            ref_mutability.lean_name(),
+            ty_at(tys, pointee, indent)
         ),
         CoreCallOp::UsizeUncheckedSub => "Trusted.MirAst.CoreCallOp.usizeUncheckedSub".into(),
         CoreCallOp::IntToLeBytes { int_ty } => format!(
@@ -1597,6 +1699,30 @@ fn vtable_desc_at(tys: &TyDefs, vt: &ir::VTableDesc, indent: usize) -> String {
     )
 }
 
+fn render_tb_facts(f: &ir::TbLocalFacts) -> String {
+    let spans_lit = list(&f.freeze_spans, |sp| {
+        format!("{{ offset := {}, size := {}, frozen := {} }}", sp.offset, sp.size, sp.frozen)
+    });
+    format!(
+        "{{ isFreeze := {}, isUnpin := {}, isUnsafeUnpin := {}, \
+         freezeSpans := {spans_lit}, isDynTrait := {} }}",
+        f.is_freeze, f.is_unpin, f.is_unsafe_unpin, f.is_dyn_trait
+    )
+}
+
+fn render_tb_type_meta(body: &ir::Body) -> String {
+    let facts_list =
+        list(body.tb_local_facts(), |(lid, f)| format!("({lid}, {})", render_tb_facts(f)));
+    if body.tb_struct_field_facts().is_empty() {
+        format!("{{ localFacts := {facts_list} }}")
+    } else {
+        let sff_list = list(body.tb_struct_field_facts(), |((sid, fi), f)| {
+            format!("(({sid}, {fi}), {})", render_tb_facts(f))
+        });
+        format!("{{ localFacts := {facts_list}, structFieldFacts := {sff_list} }}")
+    }
+}
+
 fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str) -> String {
     let field_col = indent + 2;
     let field_pad = " ".repeat(field_col);
@@ -1609,6 +1735,12 @@ fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str)
             list_pretty(body.vtables(), field_col, |vt, i| vtable_desc_at(tys, vt, i))
         )
     };
+    let tb_meta_field =
+        if body.tb_local_facts().is_empty() && body.tb_struct_field_facts().is_empty() {
+            String::new()
+        } else {
+            format!(",\n{field_pad}tbMeta := {}", render_tb_type_meta(body))
+        };
     format!(
         "{{\n\
          {field_pad}argumentCount := {},\n\
@@ -1617,7 +1749,7 @@ fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str)
          {field_pad}basicBlocks := {basic_blocks},\n\
          {field_pad}identity := {},\n\
          {field_pad}isExternal := {},\n\
-         {field_pad}abi := {}{vtables_field}\n\
+         {field_pad}abi := {}{vtables_field}{tb_meta_field}\n\
          {close_pad}}}",
         body.arg_count(),
         body.is_unsafe(),
@@ -1698,36 +1830,12 @@ const ENTRY_DEF_ID: u32 = 0;
 /// `Captured.bodies_chunk_<k>` slices combined with a balanced
 /// `_root_.List.append` tree so elaboration recursion depth stays bounded on
 /// multi-hundred- and multi-thousand-function crates.
-fn render_tb_facts(f: &ir::TbLocalFacts) -> String {
-    let spans_lit = list(&f.freeze_spans, |sp| {
-        format!("{{ offset := {}, size := {}, frozen := {} }}", sp.offset, sp.size, sp.frozen)
-    });
-    format!(
-        "{{ isFreeze := {}, isUnpin := {}, isUnsafeUnpin := {}, \
-         freezeSpans := {spans_lit}, isDynTrait := {} }}",
-        f.is_freeze, f.is_unpin, f.is_unsafe_unpin, f.is_dyn_trait
-    )
-}
-
 fn render_tb_program_meta_def(bodies: &[ir::Body]) -> String {
     let entries: Vec<String> = bodies
         .iter()
         .enumerate()
         .filter(|(_, b)| !b.tb_local_facts().is_empty() || !b.tb_struct_field_facts().is_empty())
-        .map(|(def_id, b)| {
-            let facts_list =
-                list(b.tb_local_facts(), |(lid, f)| format!("({lid}, {})", render_tb_facts(f)));
-            if b.tb_struct_field_facts().is_empty() {
-                format!("({def_id}, {{ localFacts := {facts_list} }})")
-            } else {
-                let sff_list = list(b.tb_struct_field_facts(), |((sid, fi), f)| {
-                    format!("(({sid}, {fi}), {})", render_tb_facts(f))
-                });
-                format!(
-                    "({def_id}, {{ localFacts := {facts_list}, structFieldFacts := {sff_list} }})"
-                )
-            }
-        })
+        .map(|(def_id, b)| format!("({def_id}, {})", render_tb_type_meta(b)))
         .collect();
     let body_meta_expr = list(&entries, Clone::clone);
     format!(

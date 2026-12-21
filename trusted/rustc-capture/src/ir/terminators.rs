@@ -256,6 +256,46 @@ pub enum CoreCallOp {
         mutability: Mutability,
         ty: Ty,
     },
+    /// `core::mem::MaybeUninit::<T>::uninit() -> MaybeUninit<T>`.
+    MaybeUninitUninit {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::new(val: T) -> MaybeUninit<T>`.
+    MaybeUninitNew {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::zeroed() -> MaybeUninit<T>`.
+    MaybeUninitZeroed {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::write(&mut self, val: T) -> &mut T`.
+    MaybeUninitWrite {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::as_ptr(&self) -> *const T`.
+    MaybeUninitAsPtr {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::as_mut_ptr(&mut self) -> *mut T`.
+    MaybeUninitAsMutPtr {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init(self) -> T`.
+    MaybeUninitAssumeInit {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_read(&self) -> T`.
+    MaybeUninitAssumeInitRead {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_ref(&self) -> &T`.
+    MaybeUninitAssumeInitRef {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_mut(&mut self) -> &mut T`.
+    MaybeUninitAssumeInitMut {
+        ty: Ty,
+    },
     MemSizeOf {
         ty: Ty,
     },
@@ -270,6 +310,10 @@ pub enum CoreCallOp {
     /// modeled as a 3-way demonic choice (`Ok(())`, `Err(fmt::Error)`, or
     /// panic/abort) after validating `&mut Formatter` and `&str`.
     FmtWriteStr,
+    /// `core::ptr::fn_addr_eq::<T: FnPtr, U: FnPtr>(f: T, g: U) -> bool`,
+    /// modeled as a 2-way demonic choice (`false` or `true`) because the
+    /// abstract machine does not determine function-pointer addresses.
+    FnAddrEq,
     /// `core::intrinsics::simd::simd_splat` or
     /// `core::simd::Simd::<T, N>::splat`.
     SimdSplat {
@@ -281,6 +325,70 @@ pub enum CoreCallOp {
     },
     /// `core::simd::Simd::<T, N>::to_array`.
     SimdToArray {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_add` on two `ty` operands.
+    SimdAdd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_sub` on two `ty` operands.
+    SimdSub {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_mul` on two `ty` operands.
+    SimdMul {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_div` on two `ty` operands.
+    SimdDiv {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_rem` on two `ty` operands.
+    SimdRem {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shl` on two `ty` operands.
+    SimdShl {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shr` on two `ty` operands.
+    SimdShr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_and` on two `ty` operands.
+    SimdAnd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_or` on two `ty` operands.
+    SimdOr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_xor` on two `ty` operands.
+    SimdXor {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_eq` on two `ty` operands.
+    SimdEq {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ne` on two `ty` operands.
+    SimdNe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_lt` on two `ty` operands.
+    SimdLt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_le` on two `ty` operands.
+    SimdLe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_gt` on two `ty` operands.
+    SimdGt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ge` on two `ty` operands.
+    SimdGe {
         ty: Ty,
     },
     PtrCast {
@@ -437,8 +545,8 @@ pub enum CoreCallOp {
     PtrSwap {
         ty: Ty,
     },
-    /// `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T)`, on the `*mut T`
-    /// model of `NonNull<T>` (`extract::non_null_core_call_op`).
+    /// `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T) -> NonNull<T>`
+    /// (`extract::non_null_core_call_op`).
     NonNullNewUnchecked {
         pointee: Ty,
     },
@@ -641,6 +749,57 @@ pub enum CoreCallOp {
         ok_ty: Ty,
         err_ty: Ty,
     },
+    /// `core::ptr::NonNull::<T>::new(ptr: *mut T) -> Option<NonNull<T>>`.
+    NonNullNew {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::<T>::as_ref(&self) -> &T` (`Shared`) or
+    /// `NonNull::<T>::as_mut(&mut self) -> &mut T` (`Mut`).
+    NonNullAsRef {
+        mutability: Mutability,
+        pointee: Ty,
+    },
+    /// `<core::ptr::NonNull<T> as PartialEq>::eq(&self, other: &Self) -> bool`.
+    NonNullEq {
+        pointee: Ty,
+    },
+    /// `<*const T>::as_ref(self) -> Option<&T>` (`Shared`, `Shared`),
+    /// `<*mut T>::as_ref(self) -> Option<&T>` (`Mut`, `Shared`), or
+    /// `<*mut T>::as_mut(self) -> Option<&mut T>` (`Mut`, `Mut`).
+    PtrAsRef {
+        ptr_mutability: Mutability,
+        ref_mutability: Mutability,
+        pointee: Ty,
+    },
+}
+
+impl CoreCallOp {
+    /// For a lane-wise `core::intrinsics::simd` binary intrinsic
+    /// (`simd_{add, sub, mul, div, rem, shl, shr, and, or, xor}` and the
+    /// comparisons `simd_{eq, ne, lt, le, gt, ge}`), its operand vector type
+    /// and whether it is a comparison, which returns an integer mask vector
+    /// instead of the operand type.
+    pub fn simd_lanewise(&self) -> Option<(&Ty, bool)> {
+        match self {
+            CoreCallOp::SimdAdd { ty }
+            | CoreCallOp::SimdSub { ty }
+            | CoreCallOp::SimdMul { ty }
+            | CoreCallOp::SimdDiv { ty }
+            | CoreCallOp::SimdRem { ty }
+            | CoreCallOp::SimdShl { ty }
+            | CoreCallOp::SimdShr { ty }
+            | CoreCallOp::SimdAnd { ty }
+            | CoreCallOp::SimdOr { ty }
+            | CoreCallOp::SimdXor { ty } => Some((ty, false)),
+            CoreCallOp::SimdEq { ty }
+            | CoreCallOp::SimdNe { ty }
+            | CoreCallOp::SimdLt { ty }
+            | CoreCallOp::SimdLe { ty }
+            | CoreCallOp::SimdGt { ty }
+            | CoreCallOp::SimdGe { ty } => Some((ty, true)),
+            _ => None,
+        }
+    }
 }
 
 /// A `core::num` arithmetic method that Profile v1 calls through its pinned
@@ -965,6 +1124,10 @@ impl Terminator {
                     | CoreCallOp::PtrNull { pointee, .. }
                     | CoreCallOp::PtrIsAligned { pointee, .. }
                     | CoreCallOp::NonNullNewUnchecked { pointee }
+                    | CoreCallOp::NonNullNew { pointee }
+                    | CoreCallOp::NonNullAsRef { pointee, .. }
+                    | CoreCallOp::NonNullEq { pointee }
+                    | CoreCallOp::PtrAsRef { pointee, .. }
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceIndexRange { elem, .. }
@@ -988,11 +1151,37 @@ impl Terminator {
                     | CoreCallOp::ManuallyDropNew { ty }
                     | CoreCallOp::ManuallyDropIntoInner { ty }
                     | CoreCallOp::ManuallyDropDeref { ty, .. }
+                    | CoreCallOp::MaybeUninitUninit { ty }
+                    | CoreCallOp::MaybeUninitNew { ty }
+                    | CoreCallOp::MaybeUninitZeroed { ty }
+                    | CoreCallOp::MaybeUninitWrite { ty }
+                    | CoreCallOp::MaybeUninitAsPtr { ty }
+                    | CoreCallOp::MaybeUninitAsMutPtr { ty }
+                    | CoreCallOp::MaybeUninitAssumeInit { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitRead { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitRef { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                     | CoreCallOp::MemSizeOf { ty }
                     | CoreCallOp::MemZeroed { ty }
                     | CoreCallOp::SimdSplat { ty }
                     | CoreCallOp::SimdFromArray { ty }
                     | CoreCallOp::SimdToArray { ty }
+                    | CoreCallOp::SimdAdd { ty }
+                    | CoreCallOp::SimdSub { ty }
+                    | CoreCallOp::SimdMul { ty }
+                    | CoreCallOp::SimdDiv { ty }
+                    | CoreCallOp::SimdRem { ty }
+                    | CoreCallOp::SimdShl { ty }
+                    | CoreCallOp::SimdShr { ty }
+                    | CoreCallOp::SimdAnd { ty }
+                    | CoreCallOp::SimdOr { ty }
+                    | CoreCallOp::SimdXor { ty }
+                    | CoreCallOp::SimdEq { ty }
+                    | CoreCallOp::SimdNe { ty }
+                    | CoreCallOp::SimdLt { ty }
+                    | CoreCallOp::SimdLe { ty }
+                    | CoreCallOp::SimdGt { ty }
+                    | CoreCallOp::SimdGe { ty }
                     | CoreCallOp::PtrReadUnaligned { ty, .. }
                     | CoreCallOp::PtrWriteUnaligned { ty }
                     | CoreCallOp::PtrRead { ty, .. }
@@ -1090,6 +1279,7 @@ impl Terminator {
                     | CoreCallOp::IntFromNeBytes { .. }
                     | CoreCallOp::StrAsBytes
                     | CoreCallOp::FmtWriteStr
+                    | CoreCallOp::FnAddrEq
                     | CoreCallOp::PtrCast { .. }
                     | CoreCallOp::PanicAbort
                     | CoreCallOp::VecLen
@@ -1267,7 +1457,8 @@ pub(super) fn check_switch_targets(discr_ty: &Ty, targets: &[(u128, u32)]) -> Re
         | Ty::FnPtr { .. }
         | Ty::AdtEnum(_)
         | Ty::UnsafeCell { .. }
-        | Ty::Atomic { .. } => {
+        | Ty::Atomic { .. }
+        | Ty::NonNull { .. } => {
             Err(format!("SwitchInt operand type {discr_ty:?} is not primitive-switchable"))
         }
     }

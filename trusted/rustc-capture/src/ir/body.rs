@@ -26,6 +26,13 @@ use super::{
     },
 };
 
+/// Whether `mu` is the pointer-free lowering of `core::mem::MaybeUninit<inner>`
+/// ([`super::UnionTy::is_maybe_uninit_of`], matching
+/// `Trusted.MirSemantics.isMaybeUninitTyV2`).
+fn is_maybe_uninit_ty(mu: &Ty, inner: &Ty) -> bool {
+    matches!(mu, Ty::Union(uty) if uty.is_maybe_uninit_of(inner))
+}
+
 fn is_transparent_1_wrapper(wrapper: &Ty, inner: &Ty) -> bool {
     let Ty::Struct(sty) = wrapper else {
         return false;
@@ -718,7 +725,12 @@ impl Body {
             ));
         }
         validate_local_tys_for_mode(&local_tys, &BTreeSet::new(), mode)?;
-        if let Some((idx, ty)) = local_tys.iter().enumerate().find(|(_, ty)| ty.has_nested_ref_v2())
+        // Mirrors `Trusted.MirSemantics.StubBodyStaticAdmittedTb`, which admits
+        // references behind references in signatures under Tree Borrows.
+        if let Some((idx, ty)) = local_tys
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| mode != AliasingMode::TreeBorrowsV3 && ty.has_nested_ref_v2())
         {
             return Err(format!(
                 "signature local _{idx} of type {ty:?} contains a nested `&&T` reference, \
@@ -995,9 +1007,13 @@ impl Body {
         }
         // Mirrors `Trusted.MirSemantics.bodyHasNestedRefSignatureV2`: two-level
         // `&&T` references are admitted only as intra-body locals, never in
-        // return or parameter signatures.
-        if let Some((idx, ty)) =
-            local_tys[..=arg_count].iter().enumerate().find(|(_, ty)| ty.has_nested_ref_v2())
+        // return or parameter signatures. Tree Borrows (`BodyStaticAdmittedTb`,
+        // `bodyCallAdmittedTb`) lifts this: its entry and return validity
+        // follows references behind references.
+        if let Some((idx, ty)) = local_tys[..=arg_count]
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| mode != AliasingMode::TreeBorrowsV3 && ty.has_nested_ref_v2())
         {
             return Err(format!(
                 "signature local _{idx} of type {ty:?} contains a nested `&&T` reference, \
@@ -2574,9 +2590,8 @@ impl Body {
                             && ty.is_sized()
                             && ty.is_supported_v2_pointee()
                             && dst_ty == Ty::Unit => {}
-                        // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>`
-                        // on the `*mut T` model of `NonNull<T>`, for the
-                        // pointees `ptrIsNull` admits.
+                        // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>`,
+                        // for the pointees `ptrIsNull` admits.
                         (
                             CoreCallOp::NonNullNewUnchecked { pointee },
                             [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
@@ -2587,11 +2602,120 @@ impl Body {
                                     Ty::Slice { elem } if elem.is_sized_no_ref()
                                 )
                                 || matches!(pointee, Ty::Str))
+                            && dst_ty == Ty::NonNull { pointee: Box::new(pointee.clone()) } => {}
+                        // `NonNull::new(ptr: *mut T) -> Option<NonNull<T>>`,
+                        // for the same pointees.
+                        (
+                            CoreCallOp::NonNullNew { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && (pointee.is_supported_v2_pointee()
+                                || matches!(
+                                    pointee,
+                                    Ty::Slice { elem } if elem.is_sized_no_ref()
+                                )
+                                || matches!(pointee, Ty::Str))
                             && dst_ty
-                                == Ty::RawPtr {
-                                    mutability: Mutability::Mut,
-                                    pointee: Box::new(pointee.clone()),
+                                == Ty::Option {
+                                    elem: Box::new(Ty::NonNull {
+                                        pointee: Box::new(pointee.clone()),
+                                    }),
                                 } => {}
+                        // `NonNull::add(self, count: usize) -> NonNull<T>`.
+                        (
+                            CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee },
+                            [Ty::NonNull { pointee: arg_pt }, count_ty],
+                        ) if **arg_pt == *pointee
+                            && pointee.is_sized()
+                            && pointee.is_supported_v2_pointee()
+                            && *count_ty == usize_ty
+                            && dst_ty == Ty::NonNull { pointee: Box::new(pointee.clone()) } => {}
+                        // `NonNull::<[T]>::slice_from_raw_parts(data:
+                        // NonNull<T>, len: usize) -> NonNull<[T]>`.
+                        (
+                            CoreCallOp::PtrSliceFromRawParts { mutability: Mutability::Mut, elem },
+                            [Ty::NonNull { pointee: arg_pt }, len_ty],
+                        ) if **arg_pt == *elem
+                            && elem.is_sized_no_ref()
+                            && *len_ty == usize_ty
+                            && dst_ty
+                                == Ty::NonNull {
+                                    pointee: Box::new(Ty::Slice {
+                                        elem: Box::new(elem.clone()),
+                                    }),
+                                } => {}
+                        // `NonNull::as_ptr(self) -> *mut T` (the same thin or
+                        // wide pointee) and `NonNull::cast::<U>(self) ->
+                        // NonNull<U>` (a sized `U`).
+                        (
+                            CoreCallOp::PtrCast { mutability: Mutability::Mut },
+                            [Ty::NonNull { pointee: arg_pt }],
+                        ) if (match &**arg_pt {
+                            Ty::Slice { elem } => elem.is_sized(),
+                            Ty::Str => true,
+                            s => s.is_sized(),
+                        }) && match &dst_ty {
+                            Ty::RawPtr { mutability: Mutability::Mut, pointee: dst_pt } => {
+                                arg_pt == dst_pt
+                            }
+                            Ty::NonNull { pointee: dst_pt } => dst_pt.is_sized(),
+                            _ => false,
+                        } => {}
+                        // `NonNull::as_ref(&self) -> &T` and
+                        // `NonNull::as_mut(&mut self) -> &mut T`. The receiver
+                        // is a reference to a `NonNull`, which only Profile v3
+                        // Tree Borrows admits
+                        // (`Trusted.MirSemantics.isSupportedTbLocalTy`).
+                        (
+                            CoreCallOp::NonNullAsRef { mutability, pointee },
+                            [Ty::Ref { mutability: arg_mut, pointee: recv }],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && arg_mut == mutability
+                            && **recv == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                            && recv.is_supported_v2_local()
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: *mutability,
+                                    pointee: Box::new(pointee.clone()),
+                                }
+                            && dst_ty.is_supported_v2_local() => {}
+                        // `<NonNull<T> as PartialEq>::eq(&self, &Self) -> bool`
+                        // for a sized `T`.
+                        (
+                            CoreCallOp::NonNullEq { pointee },
+                            [
+                                Ty::Ref { mutability: Mutability::Shared, pointee: lhs },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: rhs },
+                            ],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && pointee.is_sized()
+                            && **lhs == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                            && lhs == rhs
+                            && lhs.is_supported_v2_local()
+                            && dst_ty == Ty::Bool => {}
+                        // `<*const T>::as_ref`, `<*mut T>::as_ref`, and
+                        // `<*mut T>::as_mut` for a sized `T`. The body holds
+                        // both a raw pointer and a reference, which only
+                        // Profile v3 Tree Borrows admits. Tree Borrows capture
+                        // lowers the `Option<&T>` / `Option<&mut T>` result to
+                        // a payload enum
+                        // (`Trusted.MirSemantics.adtOptionShapeV2`), the only
+                        // destination `execCoreCallOp .ptrAsRef` accepts.
+                        (
+                            CoreCallOp::PtrAsRef { ptr_mutability, ref_mutability, pointee },
+                            [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && arg_mut == ptr_mutability
+                            && **arg_pt == *pointee
+                            && pointee.is_sized()
+                            && !(*ptr_mutability == Mutability::Shared
+                                && *ref_mutability == Mutability::Mut)
+                            && dst_ty.adt_option_payload()
+                                == Some(&Ty::Ref {
+                                    mutability: *ref_mutability,
+                                    pointee: Box::new(pointee.clone()),
+                                })
+                            && dst_ty.is_supported_tb_local() => {}
                         (CoreCallOp::UsizeUncheckedSub, [l_ty, r_ty])
                             if *l_ty == usize_ty && *r_ty == usize_ty && dst_ty == usize_ty => {}
                         (
@@ -2891,6 +3015,8 @@ impl Body {
                                                 && sty.layout().align_log2() == 0
                                     )
                             }) => {}
+                        (CoreCallOp::FnAddrEq, [Ty::FnPtr { .. }, Ty::FnPtr { .. }])
+                            if dst_ty == Ty::Bool => {}
                         (CoreCallOp::SimdSplat { ty }, [arg_ty])
                             if matches!(
                                 ty,
@@ -2920,6 +3046,46 @@ impl Body {
                                                 len: *lanes,
                                             }
                             ) => {}
+                        // Lane-wise `core::intrinsics::simd` binary intrinsics
+                        // over admitted integer-lane vectors
+                        // (`Trusted.MirSemantics.execSimdLanewiseV2`): both
+                        // operands have the vector type `ty`; a comparison
+                        // returns an admitted integer mask vector with the
+                        // same lane width and count, and every other
+                        // intrinsic returns `ty`.
+                        (op, [lhs_ty, rhs_ty])
+                            if op.simd_lanewise().is_some_and(|(ty, is_cmp)| {
+                                let Ty::Simd {
+                                    elem: elem @ super::SimdElemTy::Int(ity),
+                                    lanes,
+                                    align_log2,
+                                } = ty
+                                else {
+                                    return false;
+                                };
+                                let dst_ok = if is_cmp {
+                                    matches!(
+                                        &dst_ty,
+                                        Ty::Simd {
+                                            elem: mask_elem @ super::SimdElemTy::Int(mask_ity),
+                                            lanes: mask_lanes,
+                                            align_log2: mask_align,
+                                        } if mask_ity.width == ity.width
+                                            && mask_lanes == lanes
+                                            && super::simd_admitted(
+                                                *mask_elem,
+                                                *mask_lanes,
+                                                *mask_align,
+                                            )
+                                    )
+                                } else {
+                                    dst_ty == *ty
+                                };
+                                super::simd_admitted(*elem, *lanes, *align_log2)
+                                    && *lhs_ty == *ty
+                                    && *rhs_ty == *ty
+                                    && dst_ok
+                            }) => {}
                         (
                             CoreCallOp::PtrCast { mutability },
                             [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }],
@@ -3417,6 +3583,76 @@ impl Body {
                                     pointee: dst_pt,
                                 } if *dst_mut == *mutability && **dst_pt == *ty
                             ) => {}
+                        // `MaybeUninit::<T>::{uninit, zeroed}() ->
+                        // MaybeUninit<T>` and `new(val: T) ->
+                        // MaybeUninit<T>`, pointer-free `T` only
+                        // (`Trusted.MirSemantics.isMaybeUninitTyV2`).
+                        (
+                            CoreCallOp::MaybeUninitUninit { ty }
+                            | CoreCallOp::MaybeUninitZeroed { ty },
+                            [],
+                        ) if is_maybe_uninit_ty(&dst_ty, ty) => {}
+                        (CoreCallOp::MaybeUninitNew { ty }, [val_ty])
+                            if *val_ty == *ty && is_maybe_uninit_ty(&dst_ty, ty) => {}
+                        // `write(&mut self, val: T) -> &mut T`.
+                        (
+                            CoreCallOp::MaybeUninitWrite { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }, val_ty],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && *val_ty == *ty
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        // `as_ptr(&self) -> *const T` and
+                        // `as_mut_ptr(&mut self) -> *mut T`.
+                        (
+                            CoreCallOp::MaybeUninitAsPtr { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        (
+                            CoreCallOp::MaybeUninitAsMutPtr { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        // `assume_init(self) -> T` and
+                        // `assume_init_read(&self) -> T`.
+                        (CoreCallOp::MaybeUninitAssumeInit { ty }, [mu_ty])
+                            if is_maybe_uninit_ty(mu_ty, ty) && dst_ty == *ty => {}
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitRead { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty) && dst_ty == *ty => {}
+                        // `assume_init_ref(&self) -> &T` and
+                        // `assume_init_mut(&mut self) -> &mut T`.
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitRef { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitMut { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
                         _ => {
                             return Err(format!(
                                 "invalid CoreCall {op:?} arguments {arg_tys:?} -> {dst_ty:?}"
@@ -3449,7 +3685,9 @@ impl Body {
                                 ));
                             }
                         }
-                        CoreCallOp::MemSwap { .. } | CoreCallOp::OptionTake { .. } => {
+                        CoreCallOp::MemSwap { .. }
+                        | CoreCallOp::OptionTake { .. }
+                        | CoreCallOp::MaybeUninitWrite { .. } => {
                             check_move_disjoint(args, dst.local)?
                         }
                         CoreCallOp::ManuallyDropNew { ty }
@@ -3484,11 +3722,20 @@ impl Body {
                         | CoreCallOp::PtrCopyNonoverlapping { .. }
                         | CoreCallOp::PtrCopyFromNonoverlapping { .. }
                         | CoreCallOp::NonNullNewUnchecked { .. }
+                        | CoreCallOp::NonNullNew { .. }
+                        | CoreCallOp::NonNullAsRef { .. }
+                        | CoreCallOp::NonNullEq { .. }
+                        | CoreCallOp::PtrAsRef { .. }
                         | CoreCallOp::PtrCast { .. }
                         | CoreCallOp::SliceAsPtr { .. }
                         | CoreCallOp::SliceAsMutPtr { .. }
                         | CoreCallOp::SliceFromRawParts { .. }
-                        | CoreCallOp::SliceFromRawPartsMut { .. } => {
+                        | CoreCallOp::SliceFromRawPartsMut { .. }
+                        | CoreCallOp::MaybeUninitAsPtr { .. }
+                        | CoreCallOp::MaybeUninitAsMutPtr { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitRead { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitRef { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitMut { .. } => {
                             check_move_definitely_disjoint(args, dst.local)?;
                         }
                         CoreCallOp::PtrOffset { .. }
@@ -4389,17 +4636,47 @@ impl Body {
                         | CoreCallOp::PtrCopyFrom { elem: ty }
                         | CoreCallOp::PtrSwap { ty }
                         | CoreCallOp::NonNullNewUnchecked { pointee: ty }
+                        | CoreCallOp::NonNullNew { pointee: ty }
+                        | CoreCallOp::NonNullAsRef { pointee: ty, .. }
+                        | CoreCallOp::NonNullEq { pointee: ty }
+                        | CoreCallOp::PtrAsRef { pointee: ty, .. }
                         | CoreCallOp::MemReplace { ty }
                         | CoreCallOp::MemSwap { ty }
                         | CoreCallOp::ManuallyDropNew { ty }
                         | CoreCallOp::ManuallyDropIntoInner { ty }
                         | CoreCallOp::ManuallyDropDeref { ty, .. }
+                        | CoreCallOp::MaybeUninitUninit { ty }
+                        | CoreCallOp::MaybeUninitNew { ty }
+                        | CoreCallOp::MaybeUninitZeroed { ty }
+                        | CoreCallOp::MaybeUninitWrite { ty }
+                        | CoreCallOp::MaybeUninitAsPtr { ty }
+                        | CoreCallOp::MaybeUninitAsMutPtr { ty }
+                        | CoreCallOp::MaybeUninitAssumeInit { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitRead { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitRef { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                         | CoreCallOp::DefaultVal { ty }
                         | CoreCallOp::MemSizeOf { ty }
                         | CoreCallOp::MemZeroed { ty }
                         | CoreCallOp::SimdSplat { ty }
                         | CoreCallOp::SimdFromArray { ty }
                         | CoreCallOp::SimdToArray { ty }
+                        | CoreCallOp::SimdAdd { ty }
+                        | CoreCallOp::SimdSub { ty }
+                        | CoreCallOp::SimdMul { ty }
+                        | CoreCallOp::SimdDiv { ty }
+                        | CoreCallOp::SimdRem { ty }
+                        | CoreCallOp::SimdShl { ty }
+                        | CoreCallOp::SimdShr { ty }
+                        | CoreCallOp::SimdAnd { ty }
+                        | CoreCallOp::SimdOr { ty }
+                        | CoreCallOp::SimdXor { ty }
+                        | CoreCallOp::SimdEq { ty }
+                        | CoreCallOp::SimdNe { ty }
+                        | CoreCallOp::SimdLt { ty }
+                        | CoreCallOp::SimdLe { ty }
+                        | CoreCallOp::SimdGt { ty }
+                        | CoreCallOp::SimdGe { ty }
                         | CoreCallOp::MemSizeOfVal { pointee: ty }
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }
@@ -4506,6 +4783,7 @@ impl Body {
                         | CoreCallOp::IntFromNeBytes { .. }
                         | CoreCallOp::StrAsBytes
                         | CoreCallOp::FmtWriteStr
+                        | CoreCallOp::FnAddrEq
                         | CoreCallOp::PtrCast { .. }
                         | CoreCallOp::VecLen
                         | CoreCallOp::VecPush
