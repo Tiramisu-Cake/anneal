@@ -379,6 +379,7 @@ matching `projectValFieldV2`. -/
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
   | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceIndexRange _ _
   | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _ | .sliceSplitAt _ _
+  | .sliceIndexRangeTo _ _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _
   | .numIsMultipleOf _ _ | .numNextMultipleOf _ _ | .numDivCeil _ _
@@ -433,7 +434,11 @@ matching `projectValFieldV2`. -/
   | .ptrCopyFromNonoverlapping _ | .ptrRead _ _ | .ptrWrite _
   | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .nonNullNewUnchecked _
   | .nonNullNew _ | .nonNullAsRef _ _ | .nonNullEq _ | .ptrAsRef _ _ _
+  | .ptrWriteBytes _ | .ptrCastMut _ | .ptrCastConst _ | .nonNullDangling _
+  | .rawPtrEq _
   | .usizeUncheckedSub | .arrayEq _ _
+  | .sliceCopyFromSlice _ | .sliceCopyWithin _ | .sliceFill _ | .memTake _
+  | .memAlignOf _ | .memForget _
   | .panicAbort | .vecNew _ | .vecWithCapacity _ | .vecLen | .vecPush
   | .vecResize | .vecExtendFromSlice | .vecIndex | .vecIndexMut | .vecDeref
   | .vecDerefMut | .vecReserve | .boxFromVec | .boxDeref | .boxDerefMut
@@ -455,6 +460,8 @@ matching `projectValFieldV2`. -/
   | .maybeUninitWrite _ | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
   | .maybeUninitAssumeInit _ | .maybeUninitAssumeInitRead _
   | .maybeUninitAssumeInitRef _ | .maybeUninitAssumeInitMut _ => none
+  | .intFromWiden _ _ _ _ | .rangeInclusiveNew _ | .strAsPtr | .arrayCopyClone _ _
+  | .strTrimEndMatchesChar => none
 
 /-- Extract `(layout, variants)` from a payload enum `MirTy.adtEnum`
 (`0` `_sparseCasesOn`). -/
@@ -677,6 +684,11 @@ symbolic value (`.conc (.adtVal 1 (.tuple [v]))`) (`0` `_sparseCasesOn`). -/
   | .ptrWriteUnaligned _ | .ptrCopyNonoverlapping _ _
   | .ptrCopyFromNonoverlapping _ | .ptrRead _ _ | .ptrWrite _
   | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .nonNullNewUnchecked _
+  | .sliceIndexRangeTo _ _ | .sliceCopyFromSlice _ | .sliceCopyWithin _
+  | .sliceFill _ | .memTake _ | .memAlignOf _ | .memForget _
+  | .ptrWriteBytes _ | .ptrCastMut _ | .ptrCastConst _ | .nonNullDangling _
+  | .rawPtrEq _ | .intFromWiden _ _ _ _ | .rangeInclusiveNew _ | .strAsPtr
+  | .arrayCopyClone _ _ | .strTrimEndMatchesChar
   | .nonNullNew _ | .nonNullAsRef _ _ | .nonNullEq _ | .ptrAsRef _ _ _
   | .usizeUncheckedSub | .arrayEq _ _
   | .panicAbort | .vecNew _ | .vecWithCapacity _ | .vecLen | .vecPush

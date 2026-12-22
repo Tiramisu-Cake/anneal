@@ -194,6 +194,12 @@ pub enum CoreCallOp {
         mutability: Mutability,
         elem: Ty,
     },
+    /// `<[T] as Index<RangeTo<usize>>>::index` and `IndexMut::index_mut`
+    /// (also on `[T; N]` receivers).
+    SliceIndexRangeTo {
+        mutability: Mutability,
+        elem: Ty,
+    },
     SliceIsEmpty {
         elem: Ty,
     },
@@ -550,6 +556,28 @@ pub enum CoreCallOp {
     NonNullNewUnchecked {
         pointee: Ty,
     },
+    /// `core::ptr::write_bytes<T>(dst: *mut T, val: u8, count: usize)` and
+    /// `<*mut T>::write_bytes(self, val: u8, count: usize)`.
+    PtrWriteBytes {
+        ty: Ty,
+    },
+    /// `<*const T>::cast_mut(self) -> *mut T`.
+    PtrCastMut {
+        pointee: Ty,
+    },
+    /// `<*mut T>::cast_const(self) -> *const T`.
+    PtrCastConst {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::<T>::dangling() -> NonNull<T>` (destination
+    /// [`Ty::NonNull`]) and `core::ptr::dangling_mut<T>() -> *mut T`.
+    NonNullDangling {
+        pointee: Ty,
+    },
+    /// `core::ptr::eq<T>(a: *const T, b: *const T) -> bool`.
+    RawPtrEq {
+        pointee: Ty,
+    },
     /// `core::slice::<impl [T]>::as_ptr(&self) -> *const T`.
     SliceAsPtr {
         elem: Ty,
@@ -617,6 +645,33 @@ pub enum CoreCallOp {
     },
     MemAlignOfVal {
         pointee: Ty,
+    },
+    /// `core::slice::<impl [T]>::copy_from_slice(&mut self, src: &[T])`.
+    SliceCopyFromSlice {
+        elem: Ty,
+    },
+    /// `core::slice::<impl [T]>::copy_within::<R>` for `R` one of
+    /// `Range<usize>`, `RangeFrom<usize>`, and `RangeTo<usize>`.
+    SliceCopyWithin {
+        elem: Ty,
+    },
+    /// `core::slice::<impl [T]>::fill(&mut self, value: T)` for a primitive
+    /// scalar `T`.
+    SliceFill {
+        elem: Ty,
+    },
+    /// `core::mem::take::<T>(dest: &mut T) -> T` for a `T` whose `Default`
+    /// is provided by `core` (integers, `bool`, `Option<_>`).
+    MemTake {
+        ty: Ty,
+    },
+    /// `core::mem::align_of::<T>() -> usize`.
+    MemAlignOf {
+        ty: Ty,
+    },
+    /// `core::mem::forget::<T>(t: T)` for a `T` that owns no heap buffer.
+    MemForget {
+        ty: Ty,
     },
     /// `core::cell::UnsafeCell::<T>::new(value: T) -> UnsafeCell<T>`
     /// (Profile v3 TB).
@@ -771,6 +826,27 @@ pub enum CoreCallOp {
         ref_mutability: Mutability,
         pointee: Ty,
     },
+    /// `core::convert::num::<impl From<Src> for Dst>::from(small: Src) -> Dst`
+    /// for a lossless integer widening ([`int_widen_lossless`]).
+    IntFromWiden {
+        src: IntTy,
+        dst: IntTy,
+    },
+    /// `core::ops::range::RangeInclusive::<Idx>::new(start: Idx, end: Idx)`.
+    RangeInclusiveNew {
+        idx: Ty,
+    },
+    /// `core::str::<impl str>::as_ptr(&self) -> *const u8`.
+    StrAsPtr,
+    /// `<[T; N] as core::clone::Clone>::clone(&self) -> [T; N]` for
+    /// pointer-free `TrivialClone` data `T`.
+    ArrayCopyClone {
+        elem: Ty,
+        len: usize,
+    },
+    /// `core::str::<impl str>::trim_end_matches::<char>(&self, pat: char) ->
+    /// &str`.
+    StrTrimEndMatchesChar,
 }
 
 impl CoreCallOp {
@@ -800,6 +876,16 @@ impl CoreCallOp {
             _ => None,
         }
     }
+}
+
+/// Whether every value of `src` is a value of `dst`, so that
+/// `<dst as From<src>>::from` is a lossless widening (matching
+/// `Trusted.MirSemantics.intWidenLosslessV2`): a same-signedness widening
+/// needs at least as many bits, and an unsigned-to-signed widening strictly
+/// more.
+pub fn int_widen_lossless(src: IntTy, dst: IntTy) -> bool {
+    let (src_bits, dst_bits) = (src.width.bits(), dst.width.bits());
+    if src.signed == dst.signed { src_bits <= dst_bits } else { !src.signed && src_bits < dst_bits }
 }
 
 /// A `core::num` arithmetic method that Profile v1 calls through its pinned
@@ -1128,10 +1214,18 @@ impl Terminator {
                     | CoreCallOp::NonNullAsRef { pointee, .. }
                     | CoreCallOp::NonNullEq { pointee }
                     | CoreCallOp::PtrAsRef { pointee, .. }
+                    | CoreCallOp::PtrCastMut { pointee }
+                    | CoreCallOp::PtrCastConst { pointee }
+                    | CoreCallOp::NonNullDangling { pointee }
+                    | CoreCallOp::RawPtrEq { pointee }
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceIndexRange { elem, .. }
                     | CoreCallOp::SliceIndexRangeFrom { elem, .. }
+                    | CoreCallOp::SliceIndexRangeTo { elem, .. }
+                    | CoreCallOp::SliceCopyFromSlice { elem }
+                    | CoreCallOp::SliceCopyWithin { elem }
+                    | CoreCallOp::SliceFill { elem }
                     | CoreCallOp::SliceIsEmpty { elem }
                     | CoreCallOp::SliceSplitAt { elem, .. }
                     | CoreCallOp::SliceAsPtr { elem }
@@ -1144,6 +1238,7 @@ impl Terminator {
                     | CoreCallOp::PtrCopy { elem, .. }
                     | CoreCallOp::PtrCopyFrom { elem }
                     | CoreCallOp::ArrayEq { elem, .. }
+                    | CoreCallOp::ArrayCopyClone { elem, .. }
                     | CoreCallOp::VecNew { elem }
                     | CoreCallOp::VecWithCapacity { elem } => 1 + elem.ast_nodes(),
                     CoreCallOp::MemReplace { ty }
@@ -1162,6 +1257,9 @@ impl Terminator {
                     | CoreCallOp::MaybeUninitAssumeInitRef { ty }
                     | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                     | CoreCallOp::MemSizeOf { ty }
+                    | CoreCallOp::MemTake { ty }
+                    | CoreCallOp::MemAlignOf { ty }
+                    | CoreCallOp::MemForget { ty }
                     | CoreCallOp::MemZeroed { ty }
                     | CoreCallOp::SimdSplat { ty }
                     | CoreCallOp::SimdFromArray { ty }
@@ -1182,11 +1280,13 @@ impl Terminator {
                     | CoreCallOp::SimdLe { ty }
                     | CoreCallOp::SimdGt { ty }
                     | CoreCallOp::SimdGe { ty }
+                    | CoreCallOp::RangeInclusiveNew { idx: ty }
                     | CoreCallOp::PtrReadUnaligned { ty, .. }
                     | CoreCallOp::PtrWriteUnaligned { ty }
                     | CoreCallOp::PtrRead { ty, .. }
                     | CoreCallOp::PtrWrite { ty }
                     | CoreCallOp::PtrSwap { ty }
+                    | CoreCallOp::PtrWriteBytes { ty }
                     | CoreCallOp::PartialEqNe { ty }
                     | CoreCallOp::DefaultVal { ty }
                     | CoreCallOp::ScalarClone { ty } => 1 + ty.ast_nodes(),
@@ -1300,7 +1400,10 @@ impl Terminator {
                     | CoreCallOp::UnitPartialEq { .. }
                     | CoreCallOp::AtomicFence
                     | CoreCallOp::AtomicCompilerFence
-                    | CoreCallOp::SpinLoop => 1,
+                    | CoreCallOp::SpinLoop
+                    | CoreCallOp::IntFromWiden { .. }
+                    | CoreCallOp::StrAsPtr
+                    | CoreCallOp::StrTrimEndMatchesChar => 1,
                 };
                 1 + op_nodes + args.iter().map(Operand::ast_nodes).sum::<usize>() + dst.ast_nodes()
             }

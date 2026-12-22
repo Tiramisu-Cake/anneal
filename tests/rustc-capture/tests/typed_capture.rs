@@ -48,6 +48,8 @@ mod dyn_trait;
 mod enums;
 #[path = "ops/generics_and_mono.rs"]
 mod generics_and_mono;
+#[path = "ops/pointee_widening.rs"]
+mod pointee_widening;
 #[path = "ops/primitives_and_arith.rs"]
 mod primitives_and_arith;
 #[path = "ops/slices_and_arrays.rs"]
@@ -56,6 +58,8 @@ mod slices_and_arrays;
 mod structs_and_tuples;
 #[path = "ops/sysroot_and_externs.rs"]
 mod sysroot_and_externs;
+#[path = "ops/tb_ptr_unions.rs"]
+mod tb_ptr_unions;
 #[path = "ops/traits_and_exclude_trait.rs"]
 mod traits_and_exclude_trait;
 

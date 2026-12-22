@@ -91,7 +91,9 @@ anchor = """
                             ) if **s_pt == *elem
                                 && **d_pt == *elem
                                 && elem.is_sized()
-                                && elem.is_supported_v2_pointee()
+                                && (elem.is_supported_v2_pointee()
+                                    || (mode == AliasingMode::TreeBorrowsV3
+                                        && elem.is_ptr_copy_elem_tb()))
                                 && count_ty == usize_ty => {}"""
 replacement = """
                             ) if true => {
@@ -187,17 +189,18 @@ expected_baseline_diagnostic = "mutable borrow through a downcast"
 guard_id = "capture_place_mention_checks_place"
 target_file = "trusted/rustc-capture/src/ir/body.rs"
 mode = "capture"
-description = "Body::try_new checks a projected PlaceMention's place as a read operand, refusing an unsized deref"
+description = "Body::try_new checks a projected PlaceMention's place as a read operand, refusing an unsized deref other than a slice or str pointer's"
 anchor = """
                     Statement::PlaceMentionPlace { place } => {
                         if place.projection.is_empty() {
                             return Err("PlaceMentionPlace requires a projected place".into());
                         }
+                        let slice_ptr_deref = place_mention_slice_deref(&local_tys, place);
                         check_place(
                             &local_tys,
                             place,
                             "operand",
-                            false,
+                            slice_ptr_deref,
                             false,
                             promoted_locals.contains(&place.local),
                         )?;
@@ -207,10 +210,13 @@ replacement = """
                         if place.projection.is_empty() {
                             return Err("PlaceMentionPlace requires a projected place".into());
                         }
-                        let _ = place;
+                        let _ = (place, place_mention_slice_deref);
                     }"""
 negative_source = """
-pub fn selected(s: &[u8]) -> usize { let _ = *s; 0 }
+pub trait Obj { fn id(&self) -> u32; }
+pub struct Base(pub u32);
+impl Obj for Base { fn id(&self) -> u32 { self.0 } }
+pub fn selected(o: &dyn Obj) -> usize { let _ = *o; 0 }
 """
 expected_baseline_diagnostic = "unsized deref of"
 
@@ -763,3 +769,29 @@ description = "Body::try_new requires NonNull::cast to produce a thin NonNull<U>
 anchor = "                            Ty::NonNull { pointee: dst_pt } => dst_pt.is_sized(),"
 replacement = "                            Ty::NonNull { pointee: _ } => true,"
 unit_test_name = "ir::tests::core_scalar_slice_and_size_of_signature_guards"
+
+[[guards]]
+guard_id = "extract_ir_non_null_dangling_non_null_dst"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new admits NonNull::dangling into a first-class NonNull<T> destination of the same pointee"
+anchor = """
+                                    || (dst_ty
+                                        == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                                        && dst_ty.is_supported_v2_local())) => {}"""
+replacement = """
+                                    || false) => {}"""
+unit_test_name = "ir::tests::core_calls::ptr_write_bytes_cast_mutability_dangling_and_eq_ir_validation"
+
+[[guards]]
+guard_id = "extract_ir_non_null_dangling_dst_shape"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new refuses a NonNullDangling destination other than *mut T or NonNull<T> of the same pointee"
+anchor = """
+                                    || (dst_ty
+                                        == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                                        && dst_ty.is_supported_v2_local())) => {}"""
+replacement = """
+                                    || true) => {}"""
+unit_test_name = "ir::tests::core_calls::ptr_write_bytes_cast_mutability_dangling_and_eq_ir_validation"

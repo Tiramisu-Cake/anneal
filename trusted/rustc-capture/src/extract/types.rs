@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Result,
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
+    c_void::{c_void_by_value_error, is_core_c_void},
     calls::{
         CoreRange, cell_ref_non_null_field_ty, core_def_path, core_or_alloc_def_path, core_range,
         is_core_manually_drop_adt, is_core_maybe_uninit_adt, is_core_option, is_global_allocator,
@@ -248,7 +249,7 @@ fn fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
 /// Whether `adt` is the authenticated sysroot `core::marker::PhantomData`
 /// (`#[lang = "phantom_data"]`), pinned to the sysroot `core` crate via
 /// [`core_def_path`].
-fn is_core_phantom_data_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+pub(super) fn is_core_phantom_data_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
     adt.is_struct()
         && adt.is_phantom_data()
         && core_def_path(tcx, adt.did()).as_deref() == Some("core::marker::PhantomData")
@@ -334,6 +335,29 @@ fn contains_value_ptr_or_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
                     walk.skip_current_subtree();
                 }
                 ty::Ref(..) | ty::RawPtr(..) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `t` holds a reference by value, looking through raw-pointer
+/// pointees but not through function signatures or `PhantomData` (the
+/// reference-only analogue of [`contains_value_ptr_or_ref`], used where
+/// Profile v3 Tree Borrows admits raw pointers but not references).
+fn contains_value_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+    let mut walk = t.walk();
+    while let Some(arg) = walk.next() {
+        if let Some(inner) = arg.as_type() {
+            match inner.kind() {
+                ty::FnDef(..) | ty::FnPtr(..) => {
+                    walk.skip_current_subtree();
+                }
+                ty::Adt(adt, _) if is_core_phantom_data_adt(tcx, *adt) => {
+                    walk.skip_current_subtree();
+                }
+                ty::Ref(..) => return true,
                 _ => {}
             }
         }
@@ -837,6 +861,9 @@ pub(super) fn ty_in<'tcx>(
         {
             Ok(ir::Ty::Ordering)
         }
+        // `core::ffi::c_void` is admitted only as a raw-pointer pointee
+        // (`atomic::raw_ptr_pointee_ty`; see `extract::c_void`), never here.
+        ty::Adt(..) if is_core_c_void(tcx, t) => Err(c_void_by_value_error(t)),
         // `core::sync::atomic::Ordering`, `core::cell::UnsafeCell<T>`, and
         // `core::sync::atomic::Atomic<T>` are admitted as first-class Profile
         // v2 types only under `--concurrent` (`AliasingMode::ConcurrentV2`).
@@ -2087,7 +2114,10 @@ pub(super) fn collect_dyn_uses_from_body<'tcx>(
     out
 }
 
-/// Lower a concrete pointer-free crate-local union into `ir::Ty::Union`.
+/// Lower a concrete crate-local union into `ir::Ty::Union`: pointer-free in
+/// Profile v2, and under Profile v3 Tree Borrows also with raw-pointer fields
+/// (never references), which [`ir::UnionTy::try_new`] checks against
+/// [`ir::Ty::is_ptr_union_field_tb`].
 fn union_ty_with_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
@@ -2122,12 +2152,19 @@ fn union_ty_with_args<'tcx>(
         return Err(format!("unexpected union field layout: {t:?}"));
     }
     let variant = adt.non_enum_variant();
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
     let mut fields = Vec::with_capacity(variant.fields.len());
     for (index, field) in variant.fields.iter_enumerated() {
         let field_raw = tcx
             .try_normalize_erasing_regions(typing_env, field.ty(tcx, args))
             .map_err(|_| format!("unnormalizable field {index:?} in {t:?}"))?;
-        if contains_value_ptr_or_ref(tcx, field_raw) {
+        if tree_borrows && contains_value_ref(tcx, field_raw) {
+            return Err(format!(
+                "union field {index:?} of type {field_raw:?} contains a reference, which Profile \
+                 v3 Tree Borrows does not admit in a union: {t:?}"
+            ));
+        }
+        if !tree_borrows && contains_value_ptr_or_ref(tcx, field_raw) {
             return Err(format!(
                 "union field {index:?} of type {field_raw:?} contains a reference or raw pointer: {t:?}"
             ));
@@ -2825,10 +2862,13 @@ fn manually_drop_ty<'tcx>(
 /// `ManuallyDrop<T>` via [`manually_drop_ty`]) and verifies `rustc`'s
 /// `layout_of`. Capture admits only a concrete, sized, inhabited `T` whose
 /// translation is pointer-free, function-pointer-free Profile v2 data
-/// ([`ir::Ty::is_supported_v2_data`]) and a `Freeze` `MaybeUninit<T>`; every
-/// other `T` (references, raw pointers, heap handles, `UnsafeCell`/atomics)
-/// fails closed, and [`ir::UnionTy::is_maybe_uninit_of`] must hold of the
-/// result.
+/// ([`ir::Ty::is_supported_v2_data`]) and a `Freeze` `MaybeUninit<T>`. Under
+/// Profile v3 Tree Borrows it also admits a `T` of raw pointers and data
+/// ([`ir::Ty::is_ptr_union_field_tb`], holding some raw pointer), making the
+/// union pointer-bearing ([`ir::Ty::is_ptr_union_tb`]); every other `T`
+/// (references, raw pointers outside Tree Borrows, heap handles, function
+/// pointers, `UnsafeCell`/atomics) fails closed, and
+/// [`ir::UnionTy::is_maybe_uninit_of`] must hold of the result.
 fn maybe_uninit_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
@@ -2853,7 +2893,10 @@ fn maybe_uninit_ty<'tcx>(
     if !inner_raw.is_sized(tcx, typing_env) {
         return Err(format!("MaybeUninit of an unsized type is unsupported: {t:?}"));
     }
-    if contains_value_ptr_or_ref(tcx, inner_raw) {
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
+    if contains_value_ref(tcx, inner_raw)
+        || (!tree_borrows && contains_value_ptr_or_ref(tcx, inner_raw))
+    {
         return Err(format!(
             "MaybeUninit of a type holding a reference or raw pointer is unsupported \
             : {t:?}"
@@ -2865,10 +2908,18 @@ fn maybe_uninit_ty<'tcx>(
         ));
     }
     let inner_ty = ty_in(tcx, inner_raw, visiting)?;
-    if !inner_ty.is_supported_v2_data() || inner_ty.has_fn_ptr_v2() {
+    let data_payload = inner_ty.is_supported_v2_data() && !inner_ty.has_fn_ptr_v2();
+    let ptr_payload = tree_borrows && inner_ty.has_raw_ptr_tb() && inner_ty.is_ptr_union_field_tb();
+    if !data_payload && !ptr_payload {
         return Err(format!(
             "MaybeUninit payload {inner_ty:?} is outside the pointer-free Profile v2 data \
-             fragment: {t:?}"
+             fragment{}: {t:?}",
+            if tree_borrows {
+                " and is not a Tree Borrows payload of raw pointers to sized, heap-handle-free \
+                 pointees and function-pointer-free data"
+            } else {
+                ""
+            }
         ));
     }
     let key = std_adt_key(tcx.erase_and_anonymize_regions(t));

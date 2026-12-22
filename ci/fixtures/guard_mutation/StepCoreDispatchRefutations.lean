@@ -237,6 +237,13 @@ theorem refute_step_v2_usize_unchecked_sub_underflow :
       (.int .isize false) = .error .undefined :=
   rfl
 
+/-- Guard `step_v2_mem_align_of_align`: `mem::align_of::<[u16; 3]>()` is `2`
+(the alignment), not `6` (the size). -/
+theorem refute_step_v2_mem_align_of_align :
+    execCoreCallOp MemoryState.empty (.memAlignOf (.array (.int .i16 false) 3)) []
+      (.int .isize false) = .ok (v2UsizeVal 2) :=
+  rfl
+
 /-- Anti-overreach canary: the same `get_unchecked` calls (`RangeTo`,
 `RangeFrom`, and `Range`) on a `&[u8]` input over `.shared` succeed. -/
 theorem positive_step_v2_get_unchecked_shared_input :
@@ -905,4 +912,168 @@ theorem refute_step_v2_simd_lanewise_binop_map :
     execCoreCallOp MemoryState.empty (.simdShr uTy)
       [(uTy, l), (uTy, .array [u 0, u 0, u 0, u 32])] uTy = .error .undefined :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_maybe_uninit_assume_init_int_pun`:
+`MaybeUninit::<S>::assume_init` for `S = { p: *mut u8, n: usize }` fails
+closed with `.unsupported` when pointer bytes sit in `n`. -/
+theorem refute_step_v2_maybe_uninit_assume_init_int_pun :
+    let ptrU8 : MirTy := .rawPtr .mut (.int .i8 false)
+    let s : MirTy := .struct_ ⟨75, 16, 3, [0, 8]⟩ [ptrU8, .int .isize false]
+    let muS : MirTy := .union_ ⟨76, 16, 3, [0, 0]⟩ [.unit, .struct_ ⟨77, 16, 3, [0]⟩ [s]]
+    execCoreCallOp MemoryState.empty (.maybeUninitAssumeInit s)
+      [(muS, .bytes (List.replicate 16 (AllocByte.init 0 (some 1))))] s =
+      .error .unsupported :=
+  rfl
+
+/-- Guard `tb_ptr_copy_moves_whole_ptr_tags`: `copy_nonoverlapping::<*mut u8>`
+under Tree Borrows keeps the copied pointer's provenance and moves its stored
+tag (`9`) from the source slot to the destination slot. -/
+theorem refute_tb_ptr_copy_moves_whole_ptr_tags :
+    let ptrU8 : MirTy := .rawPtr .mut (.int .i8 false)
+    let a1 : Allocation :=
+      { allocId := 1, alignLog2 := 3, mutability := .mut,
+        bytes := List.replicate 8 (AllocByte.init 0 (some 1)), live := true }
+    let a2 : Allocation :=
+      { allocId := 2, alignLog2 := 3, mutability := .mut,
+        bytes := List.replicate 8 .uninit, live := true }
+    let tb1 := miriInitAllocTree { frames := [], allocTrees := [] } 1 1 8
+    let tb2 := miriInitAllocTree tb1 2 2 8
+    let st : StateTb :=
+      { frames := [], nextFrameId := 2, nextTag := 10, tbState := tb2,
+        memTags := [{ allocId := 1, byteOffset := 0, tag := 9 }],
+        allocRootTags := [(1, 1), (2, 2)], callerMem := ⟨[a1, a2]⟩,
+        mem := { nextAllocId := 3, allocations := [a1, a2] } }
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true } st
+        (.ptrCopyNonoverlapping .shared ptrU8)
+        [(.rawPtr .shared ptrU8, .ptr ⟨some 1, 0, .isize⟩),
+         (.rawPtr .mut ptrU8, .ptr ⟨some 2, 0, .isize⟩),
+         (.int .isize false, .scalar ⟨.isize, false, BitVec.ofNat 128 1⟩)]
+        [.ptrTag (some 1), .ptrTag (some 2), .none] .unit with
+     | (.ok _ _, _, st1) => tbLookupMemTag 2 0 st1.memTags
+     | _ => none) = some 9 :=
+  rfl
+
+
+/-- Guards `step_v2_core_call_ptr_eq_distinct_in_bounds`,
+`step_v2_core_call_ptr_eq_free_nonnull`,
+`step_v2_core_call_ptr_eq_slice_len`,
+`step_v2_core_call_non_null_dangling_align`,
+`step_v2_core_call_non_null_dangling_non_null_dst`, and
+`step_v2_core_call_non_null_dangling_dst_shape`:
+`rawPtrEq` decides pointers strictly inside two distinct live allocations as
+unequal but fails closed on a one-past-the-end pointer (which may share the
+next allocation's address), fails closed on a provenance-free non-null address
+such as `NonNull::dangling()` against an allocation, decides a null pointer as
+unequal to an in-bounds one, and treats slice pointers of different lengths as
+unequal. `nonNullDangling` returns the provenance-free address
+`align_of::<T>()` into a `*mut T` or `NonNull<T>` destination and fails closed
+on any other destination (`*const T`, a mismatched pointee, `Option`). -/
+theorem refute_step_v2_ptr_eq_and_dangling_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let u32Ty : MirTy := .int .i32 false
+    let mem : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+              bytes := [.init 1, .init 2], live := true },
+            { allocId := 2, alignLog2 := 0, mutability := .mut,
+              bytes := [.init 3, .init 4], live := true } ],
+        nextAllocId := 3 }
+    let eq (p q : PtrVal) : Except FaultKind Val :=
+      execCoreCallOp mem (.rawPtrEq u8Ty)
+        [(.rawPtr .shared u8Ty, .ptr p), (.rawPtr .shared u8Ty, .ptr q)] .bool
+    eq ⟨some 1, 1, .isize⟩ ⟨some 2, 0, .isize⟩ = .ok (.bool false) ∧
+    eq ⟨some 1, 2, .isize⟩ ⟨some 2, 0, .isize⟩ = .error .unsupported ∧
+    eq ⟨some 1, 1, .isize⟩ ⟨some 1, 1, .isize⟩ = .ok (.bool true) ∧
+    eq ⟨none, 1, .isize⟩ ⟨some 2, 0, .isize⟩ = .error .unsupported ∧
+    eq ⟨none, 0, .isize⟩ ⟨some 2, 0, .isize⟩ = .ok (.bool false) ∧
+    execCoreCallOp mem (.rawPtrEq (.slice u8Ty))
+      [(.rawPtr .shared (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 1),
+       (.rawPtr .shared (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 2)] .bool =
+      .ok (.bool false) ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.rawPtr .mut u32Ty) =
+      .ok (.ptr ⟨none, 4, .isize⟩) ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.nonNull u32Ty) =
+      .ok (.ptr ⟨none, 4, .isize⟩) ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.rawPtr .shared u32Ty) =
+      .error .unsupported ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.nonNull u8Ty) =
+      .error .unsupported ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.option (.nonNull u32Ty)) =
+      .error .unsupported :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_int_from_widen_lossless`: `.intFromWiden` admits
+only lossless widenings, so `i8 -> usize` fails closed with
+`.error .unsupported`, while `u8 -> usize` keeps the value. -/
+theorem refute_step_v2_int_from_widen_lossless :
+    execCoreCallOp MemoryState.empty (.intFromWiden .i8 true .isize false)
+      [(.int .i8 true, .scalar ⟨.i8, true, BitVec.ofNat 128 255⟩)] (.int .isize false) =
+      .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.intFromWiden .i8 false .isize false)
+      [(.int .i8 false, .scalar ⟨.i8, false, BitVec.ofNat 128 200⟩)] (.int .isize false) =
+      .ok (.scalar ⟨.isize, false, BitVec.ofNat 128 200⟩) :=
+  ⟨rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_range_inclusive_check_val`: `.rangeInclusiveNew`
+checks the built `{ start, end, exhausted: false }` against the destination
+struct, so an argument value that is not a valid `Idx` fails closed with
+`.error .unsupported`. A tuple destination is not the synthetic
+`RangeInclusive<Idx>` struct and also fails closed, while the struct
+destination receives `{ start, end, exhausted: false }`. -/
+theorem refute_step_v2_range_inclusive_guards :
+    let usz : MirTy := .int .isize false
+    let rangeTy : MirTy := .struct_ ⟨60, 24, 3, [0, 8, 16]⟩ [usz, usz, .bool]
+    let a : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 1⟩
+    let b : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 5⟩
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, .bool true), (usz, b)]
+      rangeTy = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, a), (usz, b)]
+      (.tuple [usz, usz, .bool]) = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, a), (usz, b)] rangeTy =
+      .ok (.tuple [a, b, .bool false]) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Read-only allocation with id `1` holding `bytes`, for the `str` and array
+`CoreCallOp` refutations. -/
+noncomputable def sharedBytesMem (bytes : List UInt8) : MemoryState :=
+  { allocations := [{
+      allocId := 1
+      alignLog2 := 0
+      mutability := .shared
+      bytes := bytes.map (fun b => .init b none)
+      live := true
+    }], nextAllocId := 2 }
+
+/-- Guards `step_v2_core_call_str_trim_end_utf8` and
+`step_v2_core_call_str_trim_end_strip`: `.strTrimEndMatchesChar` fails closed
+with `.error .unsupported` on bytes that are not valid UTF-8, removes every
+trailing copy of an ASCII needle (`"ab\0\0"` -> `"ab"`), and removes trailing
+copies of a multi-byte needle (`"aéé"` -> `"a"`). -/
+theorem refute_step_v2_str_trim_end_guards :
+    let strRef : MirTy := .ref .shared .str
+    let p : PtrVal := ⟨some 1, 0, .isize⟩
+    execCoreCallOp (sharedBytesMem [0xFF, 0x00]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 2), (.char, .char (Char.ofNat 0))] strRef =
+      .error .unsupported ∧
+    execCoreCallOp (sharedBytesMem [0x61, 0x62, 0x00, 0x00]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 4), (.char, .char (Char.ofNat 0))] strRef =
+      .ok (.slicePtr p 2) ∧
+    execCoreCallOp (sharedBytesMem [0x61, 0xC3, 0xA9, 0xC3, 0xA9]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 5), (.char, .char (Char.ofNat 0xE9))] strRef =
+      .ok (.slicePtr p 1) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_array_copy_clone_dst_ty`: `.arrayCopyClone`
+requires the destination type `[T; N]`, so a `[u8; 3]` destination for a
+`[u8; 4]` clone fails closed with `.error .unsupported`, while `[u8; 4]`
+receives the loaded array. -/
+theorem refute_step_v2_array_copy_clone_dst_ty :
+    let u8Ty : MirTy := .int .i8 false
+    let byte (n : Nat) : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 n⟩
+    let arg : MirTy × Val := (.ref .shared (.array u8Ty 4), .ptr ⟨some 1, 0, .isize⟩)
+    execCoreCallOp (sharedBytesMem [1, 2, 3, 4]) (.arrayCopyClone u8Ty 4) [arg]
+      (.array u8Ty 3) = .error .unsupported ∧
+    execCoreCallOp (sharedBytesMem [1, 2, 3, 4]) (.arrayCopyClone u8Ty 4) [arg]
+      (.array u8Ty 4) = .ok (.array [byte 1, byte 2, byte 3, byte 4]) :=
+  ⟨rfl, rfl⟩
 end GuardMutation
